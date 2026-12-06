@@ -33,84 +33,122 @@ jobs:
           cmake --build sdl2build -j4
           cmake --install sdl2build
 
-      - name: Build game library (iortcw/iortcw -> libmain.so & game modules)
+      - name: Patch iortcw sources for Android
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          def patch(path, old, new, count=1):
+              s = open(path, encoding='utf-8', errors='surrogateescape').read()
+              if s.count(old) != count:
+                  print("::error::Patch failed in %s: expected %d x %r, found %d" % (path, count, old, s.count(old)))
+                  sys.exit(1)
+              s = s.replace(old, new)
+              open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+              print("patched", path)
+
+          ANDROID_LOAD = (
+              "#ifdef __ANDROID__\n"
+              "\t{\n"
+              "\t\t/* na Androidzie moduly gry leza w nativeLibraryDir jako lib<nazwa>.so */\n"
+              "\t\tconst char *androidBase = strrchr(name, '/');\n"
+              "\t\tchar androidLib[MAX_OSPATH];\n"
+              "\t\tandroidBase = androidBase ? androidBase + 1 : name;\n"
+              "\t\tCom_sprintf(androidLib, sizeof(androidLib), \"lib%s\", androidBase);\n"
+              "\t\tlibHandle = Sys_LoadLibrary(androidLib);\n"
+              "\t\tif(!libHandle)\n"
+              "\t\t\tlibHandle = Sys_LoadLibrary(name);\n"
+              "\t}\n"
+              "#else\n"
+              "\tlibHandle = Sys_LoadLibrary(name);\n"
+              "#endif\n")
+
+          ANDROID_DEF = ("#ifdef __ANDROID__\n#define FS_ANDROID_DLL 1\n#else\n#define FS_ANDROID_DLL 0\n#endif\n")
+
+          for d in ("SP", "MP"):
+              patch(d + "/code/sys/sys_main.c",
+                    "\tlibHandle = Sys_LoadLibrary(name);\n", ANDROID_LOAD)
+
+              f = d + "/code/qcommon/files.c"
+              s = open(f, encoding='utf-8', errors='surrogateescape').read()
+              if s.count("FS_FileInPathExists(netpath)") != 1:
+                  print("::error::files.c patch failed for", d)
+                  sys.exit(1)
+              s = s.replace("FS_FileInPathExists(netpath)",
+                            "(FS_FileInPathExists(netpath) || FS_ANDROID_DLL)")
+              i = s.index("#include")
+              s = s[:i] + ANDROID_DEF + s[i:]
+              open(f, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+              print("patched", f)
+          PY
+
+      - name: Build game library (iortcw SP/MP -> libiowolfsp.so, libiowolfmp.so & game modules)
         shell: bash
         run: |
           set -o pipefail
           NDK=$ANDROID_NDK_LATEST_HOME
           TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
-          CC=$TOOLCHAIN/bin/aarch64-linux-android24-clang
-          CXX=$TOOLCHAIN/bin/aarch64-linux-android24-clang++
-          AR=$TOOLCHAIN/bin/llvm-ar
-          RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+          export CC=$TOOLCHAIN/bin/aarch64-linux-android24-clang
+          export CXX=$TOOLCHAIN/bin/aarch64-linux-android24-clang++
+          STRIP=$TOOLCHAIN/bin/llvm-strip
           mkdir -p native_out
+          : > build.log
 
           echo "== Repository files =="
-          find . -maxdepth 3 -not -path "./.git/*" -not -path "./SDL-*" -not -path "./sdl2*" | head -50
+          find . -maxdepth 2 -not -path "./.git/*" -not -path "./SDL-*" -not -path "./sdl2*" | head -40
 
-          # Build iortcw SP & MP engines and game modules for Android arm64-v8a
-          build_iortcw_dir() {
-            local make_dir="$1"
-            local tag="$2"
-            if [ ! -f "$make_dir/Makefile" ]; then return; fi
-            echo "== Building iortcw ($tag from $make_dir) =="
-            make -C "$make_dir" -j4 \
-              PLATFORM=android ARCH=arm64 \
-              CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-              USE_SDL2=1 USE_INTERNAL_SDL=0 USE_LOCAL_HEADERS=0 \
-              USE_OPENAL=0 USE_OPENAL_DLOPEN=0 USE_CURL=0 USE_CURL_DLOPEN=0 \
-              USE_CODEC_VORBIS=0 USE_CODEC_OPUS=0 USE_FREETYPE=0 \
-              USE_RENDERER_DLOPEN=0 BUILD_CLIENT=1 BUILD_SERVER=0 \
-              BUILD_GAME_SO=1 BUILD_GAME_QVM=0 \
-              OPTIMIZE="-O2 -fPIC -D__ANDROID__" \
-              CFLAGS="-I$PWD/sdl2_install/include/SDL2 -D__ANDROID__ -fPIC" \
-              LDFLAGS="-L$PWD/sdl2_install/lib -lSDL2 -llog -landroid -lGLESv1_CM -lGLESv2 -lEGL -lm -ldl" \
-              2>&1 | tee -a build.log || true
-            find "$make_dir/build" -name '*.so' 2>/dev/null | while read -r so; do
+          # Silnik budujemy jako biblioteke wspoldzielona (libiowolf*.so) ladowana przez SDLActivity.
+          # PLATFORM=linux + USE_OPENGLES=1 (iortcw ma wbudowany renderer GLES 1.1).
+          # UWAGA: nie przekazujemy CFLAGS ani BASE_CFLAGS z linii polecen - nadpisalyby flagi Makefile.
+          build_iortcw() {
+            local dir="$1" tag="$2" bin="$3"
+            echo "== Building iortcw $tag ($dir) =="
+            if ! make -C "$dir" -j"$(nproc)" \
+                PLATFORM=linux ARCH=arm64 \
+                CC="$CC" CXX="$CXX" \
+                USE_OPENGLES=1 USE_SDL=1 USE_INTERNAL_SDL=0 USE_LOCAL_HEADERS=0 \
+                USE_OPENAL=0 USE_OPENAL_DLOPEN=0 USE_CURL=0 USE_CURL_DLOPEN=0 \
+                USE_CODEC_VORBIS=0 USE_CODEC_OPUS=0 USE_FREETYPE=0 USE_MUMBLE=0 USE_VOIP=0 \
+                USE_RENDERER_DLOPEN=0 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_STANDALONE=0 \
+                BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_RENDERER_REND2=0 \
+                CLIENTBIN="$bin" FULLBINEXT=.so THREAD_LIBS="" \
+                OPTIMIZE="-O2 -fPIC -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype" \
+                LDFLAGS="-shared -Wl,-z,max-page-size=16384" \
+                SDL_CFLAGS="-I$PWD/sdl2_install/include/SDL2" \
+                SDL_LIBS="-L$PWD/sdl2_install/lib -lSDL2 -lGLESv1_CM -lEGL -llog -landroid" \
+                2>&1 | tee -a build.log; then
+              echo "::error::iortcw $tag build FAILED - last errors:"
+              grep -n -i "error" build.log | tail -40
+              return 1
+            fi
+
+            # klient (libiowolf*.so) + moduly gry (cgame/qagame/ui) -> jniLibs z prefiksem lib
+            local found=0
+            while read -r so; do
               base=$(basename "$so")
-              cp -v "$so" "native_out/${tag}_${base}"
-            done
+              case "$base" in lib*) out="$base" ;; *) out="lib$base" ;; esac
+              cp -v "$so" "native_out/$out"
+              found=1
+            done < <(find "$dir/build" -name '*.so' -not -name 'renderer_*')
+            [ "$found" = 1 ] || { echo "::error::$tag: no .so produced"; return 1; }
           }
 
-          if [ -f "SP/Makefile" ] || [ -f "MP/Makefile" ]; then
-            build_iortcw_dir "SP" "sp"
-            build_iortcw_dir "MP" "mp"
-          elif [ -f "SP/code/Makefile" ] || [ -f "MP/code/Makefile" ]; then
-            build_iortcw_dir "SP/code" "sp"
-            build_iortcw_dir "MP/code" "mp"
-          elif [ -f "Makefile" ]; then
-            make -j4 \
-              PLATFORM=android ARCH=arm64 \
-              CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-              USE_SDL2=1 USE_INTERNAL_SDL=0 USE_LOCAL_HEADERS=0 \
-              USE_OPENAL=0 USE_CURL=0 USE_RENDERER_DLOPEN=0 BUILD_SERVER=0 \
-              CFLAGS="-I$PWD/sdl2_install/include/SDL2 -D__ANDROID__ -fPIC" \
-              LDFLAGS="-L$PWD/sdl2_install/lib -lSDL2 -llog -landroid -lGLESv1_CM -lGLESv2 -lEGL -lm -ldl" \
-              2>&1 | tee -a build.log || true
-            find build -name '*.so' -exec cp -v {} native_out/ \; 2>/dev/null || true
+          build_iortcw SP sp libiowolfsp
+          if ! build_iortcw MP mp libiowolfmp; then
+            echo "::warning::MP build failed - APK will contain only single player"
           fi
 
-          # Prepare explicit SP and MP libraries for SDLActivity (libiowolfsp.so and libiowolfmp.so)
-          for cand in native_out/sp_*iowolfsp*.so native_out/sp_*wolfsp*.so native_out/sp_*.so; do
-            if [ -f "$cand" ] && [ ! -f native_out/libiowolfsp.so ]; then
-              cp -v "$cand" native_out/libiowolfsp.so
-            fi
-          done
-          for cand in native_out/mp_*iowolfmp*.so native_out/mp_*wolfmp*.so native_out/mp_*.so; do
-            if [ -f "$cand" ] && [ ! -f native_out/libiowolfmp.so ]; then
-              cp -v "$cand" native_out/libiowolfmp.so
-            fi
-          done
-          if [ -f native_out/libiowolfsp.so ]; then
-            cp -v native_out/libiowolfsp.so native_out/libmain.so
-          elif [ -f native_out/libiowolfmp.so ]; then
-            cp -v native_out/libiowolfmp.so native_out/libmain.so
-          fi
-
+          $STRIP --strip-unneeded native_out/*.so || true
           ls -la native_out
-          if [ ! -f native_out/libmain.so ]; then
-            echo "::warning::native_out/libmain.so is missing - check build.log"
+
+          if [ ! -f native_out/libiowolfsp.so ]; then
+            echo "::error::native_out/libiowolfsp.so is missing - the APK would show 'libmain.so not found'"
+            exit 1
           fi
+          # sprawdz, czy silnik eksportuje SDL_main (wymagane przez SDLActivity)
+          $TOOLCHAIN/bin/llvm-nm -D native_out/libiowolfsp.so | grep -w SDL_main \
+            || { echo "::error::libiowolfsp.so does not export SDL_main"; exit 1; }
 
       - name: APK project
         run: |
@@ -120,9 +158,13 @@ jobs:
           mkdir -p $A/java/org/libsdl/app
           mkdir -p $A/java/org/rtcw/android
 
-          cp native_out/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || echo "::warning::No native game library - APK will only contain the launcher"
+          cp native_out/*.so $A/jniLibs/arm64-v8a/
           cp -n sdl2build/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
           cp -n sdl2_install/lib/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
+          for need in libSDL2.so libiowolfsp.so; do
+            [ -f $A/jniLibs/arm64-v8a/$need ] || { echo "::error::$need missing in jniLibs"; exit 1; }
+          done
+          ls -la $A/jniLibs/arm64-v8a
 
           cp SDL-release-2.30.10/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
 
@@ -167,7 +209,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 15
+                  versionCode 16
                   versionName '1.0-rtcw'
 
                   ndk {
@@ -2797,12 +2839,15 @@ jobs:
 
                   ArrayList<String> args = new ArrayList<>();
                   args.add("+set"); args.add("basedir"); args.add(p);
+                  args.add("+set"); args.add("fs_basepath"); args.add(p);
+                  args.add("+set"); args.add("fs_homepath"); args.add(p);
                   args.add("+exec"); args.add("touch.cfg");
                   args.add("+exec"); args.add("launcher.cfg");
                   args.add("+exec"); args.add("autoexec.cfg");
 
                   if (modName != null && !modName.isEmpty()) {
                       args.add("+set"); args.add("game"); args.add(modName);
+                      args.add("+set"); args.add("fs_game"); args.add(modName);
                   }
 
                   if (connectAddr != null && connectAddr.matches("[A-Za-z0-9.:_\\-\\[\\]]{1,100}")) {
