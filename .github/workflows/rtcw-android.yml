@@ -72,6 +72,16 @@ jobs:
                 "curpack->checksum != sp_sppak_checksums[pakBasename[6]-'1'] &&\n"
                 "\t\t\t\t!( pakBasename[6] == '4' && curpack->checksum == 1958204809u ) )")
 
+          # stdout/stderr bez buforowania, zeby stdout.log pokazywal ostatnie linie takze po crashu
+          for d in ("SP", "MP"):
+              patch(d + "/code/sys/sys_main.c",
+                    "\tchar  commandLine[ MAX_STRING_CHARS ] = { 0 };\n",
+                    "\tchar  commandLine[ MAX_STRING_CHARS ] = { 0 };\n"
+                    "#ifdef __ANDROID__\n"
+                    "\tsetvbuf( stdout, NULL, _IONBF, 0 );\n"
+                    "\tsetvbuf( stderr, NULL, _IONBF, 0 );\n"
+                    "#endif\n")
+
           for d in ("SP", "MP"):
               patch(d + "/code/sys/sys_main.c",
                     "\tlibHandle = Sys_LoadLibrary(name);\n", ANDROID_LOAD)
@@ -226,7 +236,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 23
+                  versionCode 25
                   versionName '1.0-rtcw'
 
                   ndk {
@@ -279,9 +289,10 @@ jobs:
                   <activity
                       android:name="org.rtcw.android.GameActivity"
                       android:exported="true"
+                      android:process=":game"
+                      android:launchMode="singleTask"
                       android:label="RTCW"
                       android:screenOrientation="landscape"
-                      android:launchMode="standard"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                       android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
 
@@ -2833,6 +2844,11 @@ jobs:
               protected void onDestroy() {
                   running = false;
                   super.onDestroy();
+                  // silnik i SDL trzymaja stan statyczny - po wyjsciu z gry konczymy caly proces gry,
+                  // zeby kolejny start byl czysty (inaczej czarny ekran z samymi przyciskami)
+                  if (isFinishing()) {
+                      android.os.Process.killProcess(android.os.Process.myPid());
+                  }
               }
 
               @Override
@@ -2940,6 +2956,7 @@ jobs:
                   args.add("+set"); args.add("basedir"); args.add(p);
                   args.add("+set"); args.add("fs_basepath"); args.add(p);
                   args.add("+set"); args.add("fs_homepath"); args.add(p);
+                  args.add("+set"); args.add("logfile"); args.add("2");
 
                   // zapisany config (wolfconfig*.cfg) trzyma stare r_mode 640x480 i nadpisuje argumenty - usuwamy te linie
                   try {
