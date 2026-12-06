@@ -220,7 +220,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 19
+                  versionCode 20
                   versionName '1.0-rtcw'
 
                   ndk {
@@ -2852,6 +2852,34 @@ jobs:
                   args.add("+set"); args.add("basedir"); args.add(p);
                   args.add("+set"); args.add("fs_basepath"); args.add(p);
                   args.add("+set"); args.add("fs_homepath"); args.add(p);
+
+                  // zapisany config (wolfconfig*.cfg) trzyma stare r_mode 640x480 i nadpisuje argumenty - usuwamy te linie
+                  try {
+                      File[] cfgs = new File(p, "main").listFiles();
+                      if (cfgs != null) {
+                          for (File cf : cfgs) {
+                              if (!cf.getName().toLowerCase().startsWith("wolfconfig") || !cf.getName().endsWith(".cfg")) continue;
+                              java.util.List<String> keep = new ArrayList<>();
+                              boolean changed = false;
+                              java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(cf));
+                              String ln;
+                              while ((ln = br.readLine()) != null) {
+                                  if (ln.matches("(?i)\\s*seta?\\s+r_(mode|customwidth|customheight|customaspect|fullscreen)\\s.*")) {
+                                      changed = true;
+                                  } else {
+                                      keep.add(ln);
+                                  }
+                              }
+                              br.close();
+                              if (changed) {
+                                  FileWriter fw = new FileWriter(cf, false);
+                                  for (String k : keep) fw.write(k + "\n");
+                                  fw.close();
+                              }
+                          }
+                      }
+                  } catch (Exception e) {
+                  }
 
                   // rozdzielczosc = rozmiar ekranu (domyslne r_mode 640x480 zajmowalo tylko czesc ekranu)
                   int sw = 1280, sh = 720;
