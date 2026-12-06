@@ -19,10 +19,10 @@ jobs:
 
       - name: SDL2 for Android (ioquake3 / dk3)
         run: |
-          curl -L -o sdl2.zip https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.28.5.zip
+          curl -L -o sdl2.zip https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.30.10.zip
           unzip -q sdl2.zip
 
-          cmake -S SDL-release-2.28.5 -B sdl2build \
+          cmake -S SDL-release-2.30.10 -B sdl2build \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
@@ -87,12 +87,22 @@ jobs:
             find build -name '*.so' -exec cp -v {} native_out/ \; 2>/dev/null || true
           fi
 
-          # Ensure main engine binary is named libmain.so for SDLActivity (prefer SP or MP binary)
-          for cand in native_out/sp_iowolfsp*.so native_out/mp_iowolfmp*.so native_out/*wolf*.so native_out/*arm64*.so; do
-            if [ -f "$cand" ] && [ ! -f native_out/libmain.so ]; then
-              cp -v "$cand" native_out/libmain.so
+          # Prepare explicit SP and MP libraries for SDLActivity (libiowolfsp.so and libiowolfmp.so)
+          for cand in native_out/sp_*iowolfsp*.so native_out/sp_*wolfsp*.so native_out/sp_*.so; do
+            if [ -f "$cand" ] && [ ! -f native_out/libiowolfsp.so ]; then
+              cp -v "$cand" native_out/libiowolfsp.so
             fi
           done
+          for cand in native_out/mp_*iowolfmp*.so native_out/mp_*wolfmp*.so native_out/mp_*.so; do
+            if [ -f "$cand" ] && [ ! -f native_out/libiowolfmp.so ]; then
+              cp -v "$cand" native_out/libiowolfmp.so
+            fi
+          done
+          if [ -f native_out/libiowolfsp.so ]; then
+            cp -v native_out/libiowolfsp.so native_out/libmain.so
+          elif [ -f native_out/libiowolfmp.so ]; then
+            cp -v native_out/libiowolfmp.so native_out/libmain.so
+          fi
 
           ls -la native_out
           if [ ! -f native_out/libmain.so ]; then
@@ -111,7 +121,7 @@ jobs:
           cp -n sdl2build/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
           cp -n sdl2_install/lib/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
 
-          cp SDL-release-2.28.5/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
+          cp SDL-release-2.30.10/android-project/app/src/main/java/org/libsdl/app/*.java $A/java/org/libsdl/app/
 
           sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 32L * 1024 * 1024)/' $A/java/org/libsdl/app/SDLActivity.java
 
@@ -448,7 +458,8 @@ jobs:
               private static final int[] T_BTN_TEXT = { 0xFFF2E3C6, 0xFFEEEEEE, 0xFF202020 };
 
               private TextView status;
-              private Button btnPlay, btnServers, btnSettings, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog, btnExport, btnLang;
+              private Button btnPlay, btnMode, btnServers, btnSettings, btnCopy, btnMod, btnCfg, btnSkin, btnTheme, btnLog, btnExport, btnLang;
+              private boolean mpMode = false;
               private TextView titleView;
               private final List<Button> allButtons = new ArrayList<>();
               private TextView modLabel;
@@ -494,6 +505,7 @@ jobs:
                   L.init(this);
 
                   selectedMod = getSharedPreferences("q3", MODE_PRIVATE).getString("mod", "");
+                  mpMode = getSharedPreferences("q3", MODE_PRIVATE).getBoolean("mp_mode", false);
                   theme = getSharedPreferences("q3", MODE_PRIVATE).getInt("theme", 0) % 3;
 
                   float dp = getResources().getDisplayMetrics().density;
@@ -512,6 +524,12 @@ jobs:
                   titleView.setLetterSpacing(0.08f);
 
                   btnPlay = makeButton(L.t("GRAJ", "PLAY"), v -> launchGame(null));
+                  btnMode = makeButton(modeLabel(), v -> {
+                      mpMode = !mpMode;
+                      getSharedPreferences("q3", MODE_PRIVATE).edit().putBoolean("mp_mode", mpMode).apply();
+                      updatePlayButtonText();
+                      btnMode.setText(modeLabel());
+                  });
                   btnServers = makeButton(L.t("Serwery (Connect)", "Servers (Connect)"), v -> serversDialog());
                   btnSettings = makeButton(L.t("Ustawienia gry (nick, FPS, czułość, FOV)", "Game settings (name, FPS, sensitivity, FOV)"), v -> settingsDialog());
                   btnCopy = makeButton(L.t("Kopiuj pliki gry (.pk3)", "Copy game files (.pk3)"), v -> pickPk3());
@@ -539,7 +557,7 @@ jobs:
                           String item = (String) p.getItemAtPosition(pos);
                           selectedMod = noMod().equals(item) ? "" : item;
                           saveMod();
-                          btnPlay.setText(selectedMod.isEmpty() ? L.t("GRAJ", "PLAY") : L.t("GRAJ: ", "PLAY: ") + selectedMod);
+                          updatePlayButtonText();
                       }
 
                       @Override
@@ -553,6 +571,7 @@ jobs:
 
                   root.addView(titleView);
                   root.addView(btnPlay, lp());
+                  root.addView(btnMode, lp());
                   root.addView(btnServers, lp());
                   root.addView(btnSettings, lp());
                   root.addView(modLabel);
@@ -1360,10 +1379,29 @@ jobs:
                   return f.exists() && f.length() > 0;
               }
 
+              private String modeLabel() {
+                  return mpMode
+                      ? L.t("Tryb: ONLINE (Multiplayer)", "Mode: ONLINE (Multiplayer)")
+                      : L.t("Tryb: KAMPANIA (Singleplayer)", "Mode: CAMPAIGN (Singleplayer)");
+              }
+
+              private void updatePlayButtonText() {
+                  String prefix = mpMode ? L.t("GRAJ ONLINE", "PLAY ONLINE") : L.t("GRAJ SP", "PLAY SP");
+                  btnPlay.setText(selectedMod.isEmpty() ? prefix : (prefix + ": " + selectedMod));
+              }
+
               private void launchGame(String connect) {
-                  if (!hasPak0()) {
+                  boolean useMp = mpMode || (connect != null);
+                  if (!useMp && !hasPak0()) {
                       Toast.makeText(this, L.t("Brak pak0.pk3. Skopiuj pliki gry z folderu main.", "pak0.pk3 missing. Copy game files from main folder."), Toast.LENGTH_LONG).show();
                       return;
+                  }
+                  if (useMp) {
+                      File mp0 = new File(dataDir(this), "main/mp_pak0.pk3");
+                      if (!mp0.exists() && !hasPak0()) {
+                          Toast.makeText(this, L.t("Brak plików mp_pak*.pk3 / pak0.pk3 w folderze main.", "mp_pak*.pk3 / pak0.pk3 missing in main folder."), Toast.LENGTH_LONG).show();
+                          return;
+                      }
                   }
 
                   Intent i = new Intent(this, GameActivity.class);
@@ -1381,6 +1419,14 @@ jobs:
                       return;
                   }
 
+                  if (connect != null && !mpMode) {
+                      mpMode = true;
+                      getSharedPreferences("q3", MODE_PRIVATE).edit().putBoolean("mp_mode", true).apply();
+                      updatePlayButtonText();
+                      if (btnMode != null) btnMode.setText(modeLabel());
+                  }
+
+                  i.putExtra("mp", useMp);
                   if (!selectedMod.isEmpty()) i.putExtra("mod", selectedMod);
                   if (connect != null) i.putExtra("connect", connect);
                   startActivity(i);
@@ -2608,6 +2654,7 @@ jobs:
               private Button toggle, kbBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
               private String modName = "";
               private String connectAddr = "";
+              private boolean mpEnabled = false;
 
               // ustawiane, gdy silnik działa (launcher nie startuje wtedy drugiej kopii)
               static boolean running = false;
@@ -2634,6 +2681,7 @@ jobs:
                       if (modName == null) modName = "";
                       connectAddr = getIntent().getStringExtra("connect");
                       if (connectAddr == null) connectAddr = "";
+                      mpEnabled = getIntent().getBooleanExtra("mp", false);
                   }
 
                   try {
@@ -2657,6 +2705,25 @@ jobs:
               protected void onDestroy() {
                   running = false;
                   super.onDestroy();
+              }
+
+              @Override
+              protected String[] getLibraries() {
+                  boolean wantMp = mpEnabled || (getIntent() != null && getIntent().getBooleanExtra("mp", false));
+                  File libDir = new File(getApplicationInfo().nativeLibraryDir);
+                  if (wantMp && new File(libDir, "libiowolfmp.so").exists()) {
+                      return new String[] { "SDL2", "iowolfmp" };
+                  }
+                  if (!wantMp && new File(libDir, "libiowolfsp.so").exists()) {
+                      return new String[] { "SDL2", "iowolfsp" };
+                  }
+                  if (new File(libDir, "libiowolfsp.so").exists()) {
+                      return new String[] { "SDL2", "iowolfsp" };
+                  }
+                  if (new File(libDir, "libiowolfmp.so").exists()) {
+                      return new String[] { "SDL2", "iowolfmp" };
+                  }
+                  return super.getLibraries();
               }
 
               @Override
