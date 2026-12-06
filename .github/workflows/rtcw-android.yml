@@ -66,6 +66,12 @@ jobs:
 
           ANDROID_DEF = ("#ifdef __ANDROID__\n#define FS_ANDROID_DLL 1\n#else\n#define FS_ANDROID_DLL 0\n#endif\n")
 
+          # akceptuj dodatkowa wersje sp_pak4.pk3 (suma 1958204809) - tylko usuwa ostrzezenie
+          patch("SP/code/qcommon/files.c",
+                "curpack->checksum != sp_sppak_checksums[pakBasename[6]-'1'] )",
+                "curpack->checksum != sp_sppak_checksums[pakBasename[6]-'1'] &&\n"
+                "\t\t\t\t!( pakBasename[6] == '4' && curpack->checksum == 1958204809u ) )")
+
           for d in ("SP", "MP"):
               patch(d + "/code/sys/sys_main.c",
                     "\tlibHandle = Sys_LoadLibrary(name);\n", ANDROID_LOAD)
@@ -220,7 +226,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 20
+                  versionCode 23
                   versionName '1.0-rtcw'
 
                   ndk {
@@ -1771,6 +1777,64 @@ jobs:
                   box.addView(fovLabel);
                   box.addView(fov);
 
+                  // ---- rozdzielczosc ----
+                  box.addView(dialogLabel(L.t("Rozdzielczość", "Resolution")));
+                  final String[] resLabels = {
+                      L.t("Ekran (maks. 1080p)", "Screen (max 1080p)"), "720p", "540p", "480p", L.t("Własna", "Custom")
+                  };
+                  final Spinner resSp = new Spinner(this);
+                  ArrayAdapter<String> resAd = new ArrayAdapter<>(this,
+                      android.R.layout.simple_spinner_item, resLabels);
+                  resAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  resSp.setAdapter(resAd);
+                  resSp.setSelection(Math.max(0, Math.min(4, sp.getInt("res_mode", 0))));
+                  box.addView(resSp);
+
+                  final LinearLayout customRow = new LinearLayout(this);
+                  customRow.setOrientation(LinearLayout.HORIZONTAL);
+                  final EditText resW = new EditText(this);
+                  resW.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                  resW.setHint(L.t("szerokość", "width"));
+                  resW.setFilters(new InputFilter[] { new InputFilter.LengthFilter(4) });
+                  final EditText resH = new EditText(this);
+                  resH.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                  resH.setHint(L.t("wysokość", "height"));
+                  resH.setFilters(new InputFilter[] { new InputFilter.LengthFilter(4) });
+                  int cw = sp.getInt("res_w", 0), ch = sp.getInt("res_h", 0);
+                  if (cw > 0) resW.setText(String.valueOf(cw));
+                  if (ch > 0) resH.setText(String.valueOf(ch));
+                  customRow.addView(resW, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView times = new TextView(this);
+                  times.setText("  x  ");
+                  customRow.addView(times);
+                  customRow.addView(resH, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  customRow.setVisibility(resSp.getSelectedItemPosition() == 4 ? View.VISIBLE : View.GONE);
+                  box.addView(customRow);
+                  resSp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override
+                      public void onItemSelected(AdapterView<?> parent, View v, int pos, long id) {
+                          customRow.setVisibility(pos == 4 ? View.VISIBLE : View.GONE);
+                      }
+
+                      @Override
+                      public void onNothingSelected(AdapterView<?> parent) {
+                      }
+                  });
+
+                  // ---- jakosc grafiki ----
+                  box.addView(dialogLabel(L.t("Jakość grafiki", "Graphics quality")));
+                  final String[] gfxLabels = {
+                      L.t("Z gry (bez zmian)", "From game (unchanged)"),
+                      L.t("Niska", "Low"), L.t("Średnia", "Medium"), L.t("Wysoka", "High")
+                  };
+                  final Spinner gfxSp = new Spinner(this);
+                  ArrayAdapter<String> gfxAd = new ArrayAdapter<>(this,
+                      android.R.layout.simple_spinner_item, gfxLabels);
+                  gfxAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  gfxSp.setAdapter(gfxAd);
+                  gfxSp.setSelection(Math.max(0, Math.min(3, sp.getInt("gfx", -1) + 1)));
+                  box.addView(gfxSp);
+
                   ScrollView sv = new ScrollView(this);
                   sv.addView(box);
 
@@ -1790,12 +1854,20 @@ jobs:
                           ed.putInt("fps", fpsVals[fps.getSelectedItemPosition()]);
                           ed.putFloat("sens", 1f + sens.getProgress() * 0.5f);
                           ed.putInt("fov", 60 + fov.getProgress());
+                          ed.putInt("res_mode", resSp.getSelectedItemPosition());
+                          try {
+                              ed.putInt("res_w", Integer.parseInt(resW.getText().toString().trim()));
+                              ed.putInt("res_h", Integer.parseInt(resH.getText().toString().trim()));
+                          } catch (Exception e) {
+                              ed.remove("res_w").remove("res_h");
+                          }
+                          ed.putInt("gfx", gfxSp.getSelectedItemPosition() - 1);
                           ed.apply();
                           Toast.makeText(this, L.t("Zapisano. Zadziała od następnego uruchomienia gry.", "Saved. Applies from the next game launch."),
                               Toast.LENGTH_LONG).show();
                       })
                       .setNeutralButton(L.t("PRZYWRÓĆ", "RESET"), (d, w) -> {
-                          sp.edit().remove("name").remove("fps").remove("sens").remove("fov").apply();
+                          sp.edit().remove("name").remove("fps").remove("sens").remove("fov").remove("res_mode").remove("res_w").remove("res_h").remove("gfx").apply();
                           Toast.makeText(this, L.t("Przywrócono domyślne (FPS 60, reszta z gry).", "Defaults restored (FPS 60, the rest from the game)."),
                               Toast.LENGTH_LONG).show();
                       })
@@ -2842,6 +2914,22 @@ jobs:
                       int fov = sp.getInt("fov", -1);
                       if (fov >= 30 && fov <= 160) sb.append("set fov \"").append(fov).append("\"\n");
 
+                      // jakosc grafiki (preset z launchera): niska / srednia / wysoka
+                      int gfx = sp.getInt("gfx", -1);
+                      if (gfx >= 0 && gfx <= 2) {
+                          String[] names = { "r_picmip", "r_textureMode", "r_vertexLight", "r_subdivisions",
+                              "r_lodCurveError", "cg_shadows", "r_dynamiclight", "r_flares", "r_fastsky",
+                              "r_detailtextures", "r_wolffog", "r_texturebits", "r_ext_compressed_textures" };
+                          String[][] presets = {
+                              { "3", "GL_LINEAR_MIPMAP_NEAREST", "1", "16", "600", "0", "0", "0", "1", "0", "0", "16", "1" },
+                              { "1", "GL_LINEAR_MIPMAP_NEAREST", "0", "8", "250", "1", "1", "0", "0", "0", "1", "0", "0" },
+                              { "0", "GL_LINEAR_MIPMAP_LINEAR", "0", "4", "250", "1", "1", "1", "0", "1", "1", "0", "0" }
+                          };
+                          for (int qi = 0; qi < names.length; qi++) {
+                              sb.append("set ").append(names[qi]).append(" \"").append(presets[gfx][qi]).append("\"\n");
+                          }
+                      }
+
                       FileWriter lw = new FileWriter(new File(p, "main/launcher.cfg"), false);
                       lw.write(sb.toString());
                       lw.close();
@@ -2885,17 +2973,26 @@ jobs:
                   int sw = 1280, sh = 720;
                   try {
                       android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                      sw = Math.max(dm.widthPixels, dm.heightPixels);
-                      sh = Math.min(dm.widthPixels, dm.heightPixels);
-                      if (sh > 1080) {
-                          sw = Math.round(sw * 1080f / sh);
-                          sh = 1080;
+                      int rw = Math.max(dm.widthPixels, dm.heightPixels);
+                      int rh = Math.min(dm.widthPixels, dm.heightPixels);
+                      SharedPreferences gp = getSharedPreferences("q3", MODE_PRIVATE);
+                      int rm = gp.getInt("res_mode", 0);
+                      if (rm == 4 && gp.getInt("res_w", 0) > 0 && gp.getInt("res_h", 0) > 0) {
+                          // wlasna rozdzielczosc z launchera
+                          sw = Math.max(320, Math.min(3840, gp.getInt("res_w", rw)));
+                          sh = Math.max(240, Math.min(2160, gp.getInt("res_h", rh)));
+                      } else {
+                          int[] targets = { 1080, 720, 540, 480 };
+                          int th = targets[Math.max(0, Math.min(3, rm))];
+                          if (rh < th) th = rh;
+                          sw = Math.round(rw * (float) th / rh);
+                          sh = th;
                       }
                       sw &= ~1;
                       sh &= ~1;
                   } catch (Exception e) {
                   }
-                  args.add("+set"); args.add("r_fullscreen"); args.add("1");
+                  args.add("+set"); args.add("r_fullscreen"); args.add("0");
                   args.add("+set"); args.add("r_mode"); args.add("-1");
                   args.add("+set"); args.add("r_customwidth"); args.add(String.valueOf(sw));
                   args.add("+set"); args.add("r_customheight"); args.add(String.valueOf(sh));
