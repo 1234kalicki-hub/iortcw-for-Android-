@@ -114,7 +114,7 @@ jobs:
                 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_RENDERER_REND2=0 \
                 CLIENTBIN="$bin" FULLBINEXT=.so THREAD_LIBS="" \
                 OPTIMIZE="-O2 -fPIC -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype" \
-                LDFLAGS="-shared -Wl,-z,max-page-size=16384" \
+                LDFLAGS="-shared -static-libstdc++ -Wl,-z,max-page-size=16384" \
                 SDL_CFLAGS="-I$PWD/sdl2_install/include/SDL2" \
                 SDL_LIBS="-L$PWD/sdl2_install/lib -lSDL2 -lGLESv1_CM -lEGL -llog -landroid" \
                 2>&1 | tee -a build.log; then
@@ -135,20 +135,31 @@ jobs:
           }
 
           build_iortcw SP sp libiowolfsp
-          if ! build_iortcw MP mp libiowolfmp; then
-            echo "::warning::MP build failed - APK will contain only single player"
-          fi
+          build_iortcw MP mp libiowolfmp
+
+          # zapas: dolacz libc++_shared.so z NDK, gdyby jakas biblioteka jej jednak potrzebowala
+          LIBCXX=$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so
+          if [ -f "$LIBCXX" ]; then cp -v "$LIBCXX" native_out/libc++_shared.so; else echo "::warning::libc++_shared.so not found in NDK"; fi
 
           $STRIP --strip-unneeded native_out/*.so || true
+          echo "== NEEDED libraries =="
+          for f in native_out/libiowolf*.so; do
+            echo "-- $f"; $TOOLCHAIN/bin/llvm-readelf -d "$f" | grep NEEDED
+          done
           ls -la native_out
 
           if [ ! -f native_out/libiowolfsp.so ]; then
             echo "::error::native_out/libiowolfsp.so is missing - the APK would show 'libmain.so not found'"
             exit 1
           fi
-          # sprawdz, czy silnik eksportuje SDL_main (wymagane przez SDLActivity)
-          $TOOLCHAIN/bin/llvm-nm -D native_out/libiowolfsp.so | grep -w SDL_main \
-            || { echo "::error::libiowolfsp.so does not export SDL_main"; exit 1; }
+          # sprawdz SP i MP: silnik + moduly gry + eksport SDL_main (wymagane przez SDLActivity)
+          for m in sp mp; do
+            for f in libiowolf$m.so libcgame.$m.arm64.so libqagame.$m.arm64.so libui.$m.arm64.so; do
+              [ -f native_out/$f ] || { echo "::error::$f is missing"; exit 1; }
+            done
+            $TOOLCHAIN/bin/llvm-nm -D native_out/libiowolf$m.so | grep -w SDL_main \
+              || { echo "::error::libiowolf$m.so does not export SDL_main"; exit 1; }
+          done
 
       - name: APK project
         run: |
@@ -161,7 +172,7 @@ jobs:
           cp native_out/*.so $A/jniLibs/arm64-v8a/
           cp -n sdl2build/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
           cp -n sdl2_install/lib/*.so $A/jniLibs/arm64-v8a/ 2>/dev/null || true
-          for need in libSDL2.so libiowolfsp.so; do
+          for need in libSDL2.so libiowolfsp.so libiowolfmp.so libcgame.mp.arm64.so libqagame.mp.arm64.so libui.mp.arm64.so; do
             [ -f $A/jniLibs/arm64-v8a/$need ] || { echo "::error::$need missing in jniLibs"; exit 1; }
           done
           ls -la $A/jniLibs/arm64-v8a
@@ -209,7 +220,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 16
+                  versionCode 18
                   versionName '1.0-rtcw'
 
                   ndk {
