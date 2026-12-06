@@ -50,11 +50,11 @@ jobs:
 
           # Build iortcw SP & MP engines and game modules for Android arm64-v8a
           build_iortcw_dir() {
-            local src_dir="$1"
+            local make_dir="$1"
             local tag="$2"
-            if [ ! -d "$src_dir" ]; then return; fi
-            echo "== Building iortcw ($tag from $src_dir) =="
-            make -C "$src_dir" -j4 \
+            if [ ! -f "$make_dir/Makefile" ]; then return; fi
+            echo "== Building iortcw ($tag from $make_dir) =="
+            make -C "$make_dir" -j4 \
               PLATFORM=android ARCH=arm64 \
               CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
               USE_SDL2=1 USE_INTERNAL_SDL=0 USE_LOCAL_HEADERS=0 \
@@ -66,13 +66,16 @@ jobs:
               CFLAGS="-I$PWD/sdl2_install/include/SDL2 -D__ANDROID__ -fPIC" \
               LDFLAGS="-L$PWD/sdl2_install/lib -lSDL2 -llog -landroid -lGLESv1_CM -lGLESv2 -lEGL -lm -ldl" \
               2>&1 | tee -a build.log || true
-            find "$src_dir/build" -name '*.so' 2>/dev/null | while read -r so; do
+            find "$make_dir/build" -name '*.so' 2>/dev/null | while read -r so; do
               base=$(basename "$so")
               cp -v "$so" "native_out/${tag}_${base}"
             done
           }
 
-          if [ -d "SP/code" ] || [ -d "MP/code" ]; then
+          if [ -f "SP/Makefile" ] || [ -f "MP/Makefile" ]; then
+            build_iortcw_dir "SP" "sp"
+            build_iortcw_dir "MP" "mp"
+          elif [ -f "SP/code/Makefile" ] || [ -f "MP/code/Makefile" ]; then
             build_iortcw_dir "SP/code" "sp"
             build_iortcw_dir "MP/code" "mp"
           elif [ -f "Makefile" ]; then
