@@ -97,6 +97,58 @@ jobs:
               s = s[:i] + ANDROID_DEF + s[i:]
               open(f, 'w', encoding='utf-8', errors='surrogateescape').write(s)
               print("patched", f)
+
+          # --- powrot do aplikacji: SDL tworzy nowy kontekst GL (SDL_RENDER_DEVICE_RESET), silnik
+          # nie przeladowuje tekstur => czarny ekran. Planujemy vid_restart po powrocie z tla.
+          def patch_opt(path, old, new):
+              s = open(path, encoding='utf-8', errors='surrogateescape').read()
+              if s.count(old) != 1:
+                  print("::warning::optional patch skipped in %s: %r found %d x" % (path, old[:50], s.count(old)))
+                  return
+              open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s.replace(old, new))
+              print("patched", path)
+
+          for d in ("SP", "MP"):
+              f = d + "/code/sdl/sdl_input.c"
+              patch_opt(f, "static int vidRestartTime = 0;\n",
+                        "static int vidRestartTime = 0;\n"
+                        "#ifdef __ANDROID__\n"
+                        "static qboolean androidWasMinimized = qfalse;\n"
+                        "#endif\n")
+              patch_opt(f,
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_MINIMIZED:    Cvar_SetValue( \"com_minimized\", 1 ); break;\n"
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_RESTORED:\n"
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_MAXIMIZED:    Cvar_SetValue( \"com_minimized\", 0 ); break;\n",
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_MINIMIZED:\n"
+                        "\t\t\t\t\t\tCvar_SetValue( \"com_minimized\", 1 );\n"
+                        "#ifdef __ANDROID__\n"
+                        "\t\t\t\t\t\tandroidWasMinimized = qtrue;\n"
+                        "#endif\n"
+                        "\t\t\t\t\t\tbreak;\n"
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_RESTORED:\n"
+                        "\t\t\t\t\tcase SDL_WINDOWEVENT_MAXIMIZED:\n"
+                        "\t\t\t\t\t\tCvar_SetValue( \"com_minimized\", 0 );\n"
+                        "#ifdef __ANDROID__\n"
+                        "\t\t\t\t\t\tif( androidWasMinimized )\n"
+                        "\t\t\t\t\t\t{\n"
+                        "\t\t\t\t\t\t\tandroidWasMinimized = qfalse;\n"
+                        "\t\t\t\t\t\t\tvidRestartTime = Sys_Milliseconds( ) + 700;\n"
+                        "\t\t\t\t\t\t}\n"
+                        "#endif\n"
+                        "\t\t\t\t\t\tbreak;\n")
+              patch_opt(f,
+                        "\t\t\tcase SDL_QUIT:\n\t\t\t\tCbuf_ExecuteText(EXEC_NOW, \"quit Closed window\\n\");\n",
+                        "#ifdef __ANDROID__\n"
+                        "\t\t\tcase SDL_RENDER_DEVICE_RESET:\n"
+                        "\t\t\tcase SDL_RENDER_TARGETS_RESET:\n"
+                        "\t\t\t\tvidRestartTime = Sys_Milliseconds( ) + 300;\n"
+                        "\t\t\t\tbreak;\n"
+                        "#endif\n"
+                        "\t\t\tcase SDL_QUIT:\n\t\t\t\tCbuf_ExecuteText(EXEC_NOW, \"quit Closed window\\n\");\n")
+              # nie rob vid_restart w trakcie ladowania mapy / laczenia - poczekaj do konca
+              patch_opt(f,
+                        "\tif( ( vidRestartTime != 0 ) && ( vidRestartTime < Sys_Milliseconds( ) ) )\n",
+                        "\tif( ( vidRestartTime != 0 ) && ( vidRestartTime < Sys_Milliseconds( ) ) && !loading )\n")
           PY
 
       - name: Build game library (iortcw SP/MP -> libiowolfsp.so, libiowolfmp.so & game modules)
@@ -236,7 +288,7 @@ jobs:
                   applicationId 'org.rtcw.android'
                   minSdk 24
                   targetSdk 34
-                  versionCode 25
+                  versionCode 26
                   versionName '1.0-rtcw'
 
                   ndk {
@@ -294,7 +346,7 @@ jobs:
                       android:label="RTCW"
                       android:screenOrientation="landscape"
                       android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"/>
+                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation|locale|layoutDirection|fontScale|mcc|mnc"/>
 
                             <activity
                                 android:name="org.rtcw.android.CfgActivity"
@@ -1463,6 +1515,22 @@ jobs:
                   btnPlay.setText(selectedMod.isEmpty() ? prefix : (prefix + ": " + selectedMod));
               }
 
+              // GameActivity dziala w osobnym procesie (:game), wiec jej statyczne pole "running"
+              // jest z launchera niewidoczne - sprawdzamy proces przez ActivityManager
+              private boolean isGameProcessAlive() {
+                  try {
+                      android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                      java.util.List<android.app.ActivityManager.RunningAppProcessInfo> l = am.getRunningAppProcesses();
+                      if (l != null) {
+                          for (android.app.ActivityManager.RunningAppProcessInfo p : l) {
+                              if ((getPackageName() + ":game").equals(p.processName)) return true;
+                          }
+                      }
+                  } catch (Exception e) {
+                  }
+                  return false;
+              }
+
               private void launchGame(String connect) {
                   boolean useMp = mpMode || (connect != null);
                   if (!useMp && !hasPak0()) {
@@ -1479,7 +1547,7 @@ jobs:
 
                   Intent i = new Intent(this, GameActivity.class);
 
-                  if (GameActivity.running) {
+                  if (isGameProcessAlive()) {
                       if (connect != null) {
                           Toast.makeText(this,
                               L.t("Gra już działa. Zamknij ją (menu gry > Quit) i wybierz serwer ponownie.", "The game is already running. Close it (game menu > Quit) and pick the server again."),
@@ -1487,6 +1555,9 @@ jobs:
                           return;
                       }
                       // wróć do działającej gry zamiast uruchamiać drugą kopię
+                      // (extras dla pewności, gdyby system musiał odtworzyć activity)
+                      i.putExtra("mp", useMp);
+                      if (!selectedMod.isEmpty()) i.putExtra("mod", selectedMod);
                       i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                       startActivity(i);
                       return;
@@ -2841,14 +2912,29 @@ jobs:
               }
 
               @Override
+              protected void onPause() {
+                  // puszczamy wszystkie wcisniete przyciski, zeby po powrocie nic sie nie "kleilo"
+                  try {
+                      if (pad != null) pad.releaseAll();
+                  } catch (Exception e) {
+                  }
+                  super.onPause();
+              }
+
+              @Override
+              protected void onNewIntent(android.content.Intent intent) {
+                  super.onNewIntent(intent);
+                  // singleTask: powrot do dzialajacej gry - nie zmieniamy intentu (tryb SP/MP, mod, serwer)
+              }
+
+              @Override
               protected void onDestroy() {
                   running = false;
                   super.onDestroy();
-                  // silnik i SDL trzymaja stan statyczny - po wyjsciu z gry konczymy caly proces gry,
-                  // zeby kolejny start byl czysty (inaczej czarny ekran z samymi przyciskami)
-                  if (isFinishing()) {
-                      android.os.Process.killProcess(android.os.Process.myPid());
-                  }
+                  // silnik i SDL trzymaja stan statyczny - po zniszczeniu activity (takze przez system)
+                  // konczymy caly proces gry, zeby kolejny start byl czysty
+                  // (inaczej czarny ekran z samymi przyciskami)
+                  android.os.Process.killProcess(android.os.Process.myPid());
               }
 
               @Override
