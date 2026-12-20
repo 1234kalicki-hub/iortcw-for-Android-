@@ -101,6 +101,44 @@ jobs:
             sed -i '0,/^#include/s//#include "rtcw_gl4es.h"\n#include/' "$f"
           done
 
+          # stdout/stderr silnika -> logcat (tag RTCW)
+          cat > "$GITHUB_WORKSPACE/logshim.c" <<'EOF'
+          #include <android/log.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          #include <unistd.h>
+          static int pfd[2];
+          static void *pump(void *a)
+          {
+              char buf[1024], line[1024];
+              int len = 0;
+              ssize_t n, i;
+              while ((n = read(pfd[0], buf, sizeof buf)) > 0) {
+                  for (i = 0; i < n; i++) {
+                      char ch = buf[i];
+                      if (ch == '\n' || len >= (int)sizeof(line) - 1) {
+                          line[len] = 0;
+                          if (len) __android_log_write(ANDROID_LOG_INFO, "RTCW", line);
+                          len = 0;
+                          if (ch != '\n') line[len++] = ch;
+                      } else line[len++] = ch;
+                  }
+              }
+              return 0;
+          }
+          __attribute__((constructor)) static void rtcw_logshim(void)
+          {
+              pthread_t t;
+              setvbuf(stdout, 0, _IOLBF, 0);
+              setvbuf(stderr, 0, _IONBF, 0);
+              if (pipe(pfd) < 0) return;
+              dup2(pfd[1], 1);
+              dup2(pfd[1], 2);
+              pthread_create(&t, 0, pump, 0);
+              pthread_detach(t);
+          }
+          EOF
+
           build_engine() {
             D="$1"; LIBNAME="$2"; L=$(echo "$D" | tr 'A-Z' 'a-z')
             cd "$GITHUB_WORKSPACE/$D"
@@ -123,8 +161,9 @@ jobs:
             test -n "$OBJS"
             echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
             find "$B" -maxdepth 1 -type d
+            "$TC/aarch64-linux-android24-clang" -fPIC -c "$GITHUB_WORKSPACE/logshim.c" -o "$OUT/logshim.o"
             set +e
-            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS \
+            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS "$OUT/logshim.o" \
               -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
               -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
             LINKRC=${PIPESTATUS[0]}
@@ -709,7 +748,7 @@ jobs:
               volatile int copiedCount = 0;
 
               String t(String a, String b) { return pl ? a : b; }
-              File base() { return new File(getExternalFilesDir(null), "rtcw"); }
+              File base() { return new File(getFilesDir(), "rtcw"); }
 
               @Override protected void onCreate(Bundle s) {
                   super.onCreate(s);
@@ -862,8 +901,18 @@ jobs:
                       } else sb.append(t("(brak pliku)", "(no file)")).append('\n');
                   } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
                   try {
+                      File cf = new File(getFilesDir(), "main/crashlog.txt");
+                      if (cf.exists()) {
+                          sb.append("\n=== crashlog.txt ===\n");
+                          try (BufferedReader r = new BufferedReader(new FileReader(cf))) {
+                              String l;
+                              while ((l = r.readLine()) != null) sb.append(l).append('\n');
+                          }
+                      }
+                  } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
+                  try {
                       sb.append("\n=== logcat ===\n");
-                      Process pr = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "400" });
+                      Process pr = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "3000", "RTCW:V", "SDL:V", "SDL/APP:V", "LIBGL:V", "libc:V", "DEBUG:V", "AndroidRuntime:V", "*:S" });
                       try (BufferedReader r = new BufferedReader(new InputStreamReader(pr.getInputStream()))) {
                           String l;
                           while ((l = r.readLine()) != null) sb.append(l).append('\n');
