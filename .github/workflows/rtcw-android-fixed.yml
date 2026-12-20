@@ -1,0 +1,2947 @@
+name: rtcw-android
+
+# Buduje iortcw (SP + MP) jako APK na Androida (arm64-v8a):
+#  - silnik z Makefile repo (cross-compile NDK), SDL2 2.30.x, OpenGL przez gl4es
+#  - launcher (PL/EN, SP/MP, nick gracza, skalowanie obrazu (100%/50%/33%/640x480/wlasna) na pelny ekran; czarne pasy opcjonalnie,
+#    jakosc grafiki, FOV, edytor cfg, import pk3, argumenty)
+#  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
+#    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
+#  - zyroskop (wl./wyl. przyciskiem na pasku lub na ekranie, czulosc + odwracanie osi w OPCJACH),
+#    tryb przelacznika per przycisk, plywajacy joystick, auto-bieg, wibracja, skalowanie przyciskow
+#  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
+# Wynik: artefakt rtcw-android-apk (app-debug.apk)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+    paths: [ '.github/workflows/rtcw-android.yml' ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      SDL_TAG: release-2.30.8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y patchelf cmake ninja-build python3
+
+      - name: Build SDL2 (ndk-build)
+        run: |
+          export NDK="${{ steps.ndk.outputs.ndk-path }}"
+          echo "NDK=$NDK" >> $GITHUB_ENV
+          git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git "$GITHUB_WORKSPACE/SDL"
+          cd "$GITHUB_WORKSPACE/SDL"
+          "$NDK/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk \
+            APP_PLATFORM=android-24 APP_ABI=arm64-v8a APP_STL=c++_shared \
+            NDK_LIBS_OUT="$PWD/out/libs" NDK_OUT="$PWD/out/obj" -j"$(nproc)"
+          ls -l out/libs/arm64-v8a
+
+      - name: Build gl4es (OpenGL 1.x -> GLES2)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/gl4es" && cd "$GITHUB_WORKSPACE/gl4es"
+          git init -q && git remote add origin https://github.com/ptitSeb/gl4es.git
+          git fetch -q --depth 1 origin a025615bc79ac43ec911dced8fe5b8eb45a0b72d
+          git checkout -q FETCH_HEAD
+          # gl4es: ponowna inicjalizacja (vid_restart) + ujemny viewport
+          sed -i '0,/    fpe_FreePSA();/s//    fpe_FreePSA();\n    inited = 0;/' src/gl/init.c
+          grep -q 'inited = 0;' src/gl/init.c
+          sed -i 's/if (x >= 0 \&\& y >= 0 \&\& width >= 0 \&\& height >= 0) {/if (width >= 0 \&\& height >= 0) {/' src/gl/raster.c
+          python3 - <<'PY'
+          p='src/gl/glstate.c'
+          s=open(p).read()
+          a='\t#ifdef GL4ES_COMPILE_FOR_USE_IN_SHARED_LIB\n\t\tglstate=NULL;\n\t\tmemset(&default_glstate,0,sizeof(glstate_t));\n\t#endif\n'
+          assert s.count(a)==1
+          s=s.replace(a,'\tglstate=NULL;\n\tmemset(&default_glstate,0,sizeof(glstate_t));\n')
+          open(p,'w').write(s)
+          PY
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF \
+            -DNOEGL=ON -DNO_INIT_CONSTRUCTOR=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build -j"$(nproc)"
+          GL=$(find . -name 'libGL.so*' -type f | head -1)
+          echo "libGL: $GL"
+          test -n "$GL"
+          mkdir -p "$GITHUB_WORKSPACE/native"
+          cp "$GL" "$GITHUB_WORKSPACE/native/libGL.so"
+          patchelf --set-soname libGL.so "$GITHUB_WORKSPACE/native/libGL.so"
+          for SYM in initialize_gl4es close_gl4es gl4es_GetProcAddress set_getprocaddress; do
+            nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -q " T $SYM\$" || { echo "::error::libGL.so nie eksportuje $SYM"; exit 1; }
+          done
+
+      - name: Build iortcw engines (SP + MP)
+        run: |
+          set -e
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SDL="$GITHUB_WORKSPACE/SDL"
+          SDLLIBS="$SDL/out/libs/arm64-v8a"
+          OUT="$GITHUB_WORKSPACE/native"
+          GLDIR="$OUT"
+          CCX="$TC/aarch64-linux-android24-clang -fPIC -DUSE_GL4ES -I$GITHUB_WORKSPACE/gl4es/include -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
+          CXXX="$TC/aarch64-linux-android24-clang++ -fPIC -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
+
+          # aarch64 w q_platform.h (jesli brak)
+          for f in $(find SP MP -name q_platform.h); do
+            if ! grep -q aarch64 "$f"; then
+              sed -i '0,/^#define __Q_PLATFORM_H/s//#define __Q_PLATFORM_H\n#ifdef __aarch64__\n#define ARCH_STRING "arm64"\n#define Q3_LITTLE_ENDIAN\n#endif/' "$f"
+            fi
+          done
+
+          # patch silnika: funkcje GL z gl4es (gl4es_GetProcAddress), init gl4es po utworzeniu kontekstu
+          cat > "$GITHUB_WORKSPACE/engine_patch.py" <<'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+
+          # wszystkie funkcje GL biora sie z gl4es, nie z SDL/GLES
+          s = s.replace('SDL_GL_GetProcAddress', 'Q_GetProcAddress')
+          rep('#include "sdl_icon.h"\n',
+              '#include "sdl_icon.h"\n'
+              '\n#ifdef USE_GL4ES\n'
+              '#include "gl4esinit.h"\n'
+              '#define Q_GetProcAddress gl4es_GetProcAddress\n'
+              'static void GLimp_GL4ES_GetMainFBSize( int *w, int *h ) {\n'
+              '\tSDL_Window *win = SDL_GL_GetCurrentWindow();\n'
+              '\t*w = *h = 0;\n'
+              '\tif ( win ) SDL_GL_GetDrawableSize( win, w, h );\n'
+              '}\n'
+              '#else\n'
+              '#define Q_GetProcAddress SDL_GL_GetProcAddress\n'
+              '#endif\n')
+          # kontekst GLES 2.0 dla gl4es
+          rep('\t\tSDL_SetWindowIcon( SDL_window, icon );\n',
+              '\t\tSDL_SetWindowIcon( SDL_window, icon );\n'
+              '#ifdef USE_GL4ES\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MAJOR_VERSION, 2 );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MINOR_VERSION, 0 );\n'
+              '#endif\n')
+          # inicjalizacja gl4es zaraz po utworzeniu kontekstu
+          rep('\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n',
+              '#ifdef USE_GL4ES\n'
+              '\t\t\tset_getprocaddress( SDL_GL_GetProcAddress );\n'
+              '\t\t\tset_getmainfbsize( GLimp_GL4ES_GetMainFBSize );\n'
+              '\t\t\tinitialize_gl4es();\n'
+              '\t\t\t{ int dw = 0, dh = 0; SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );\n'
+              '\t\t\t  if ( dw > 0 && dh > 0 && ( dw != glConfig.vidWidth || dh != glConfig.vidHeight ) ) {\n'
+              '\t\t\t    ri.Printf( PRINT_ALL, "Surface %dx%d differs from mode %dx%d - using surface size\\n", dw, dh, glConfig.vidWidth, glConfig.vidHeight );\n'
+              '\t\t\t    glConfig.vidWidth = dw; glConfig.vidHeight = dh; glConfig.windowAspect = (float)dw / (float)dh; } }\n'
+              '#endif\n'
+              '\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n')
+          # zamkniecie gl4es przed usunieciem kontekstu (vid_restart)
+          rep('\t\tGLimp_ClearProcAddresses();\n\t\tSDL_GL_DeleteContext( SDL_glContext );\n\t\tSDL_glContext = NULL;\n\t}\n\n\tif( SDL_window != NULL )',
+              '\t\tGLimp_ClearProcAddresses();\n#ifdef USE_GL4ES\n\t\tclose_gl4es();\n#endif\n\t\tSDL_GL_DeleteContext( SDL_glContext );\n\t\tSDL_glContext = NULL;\n\t}\n\n\tif( SDL_window != NULL )')
+          # nie spadaj do 640x480 po vid_restart na Androidzie
+          rep('\t\tdisplay = SDL_GetWindowDisplayIndex( SDL_window );\n\t\tif( display < 0 )\n\t\t{\n\t\t\tri.Printf( PRINT_DEVELOPER, "SDL_GetWindowDisplayIndex() failed: %s\\n", SDL_GetError() );\n\t\t}\n',
+              '\t\tint windowDisplay = SDL_GetWindowDisplayIndex( SDL_window );\n\t\tif( windowDisplay < 0 )\n\t\t{\n\t\t\tri.Printf( PRINT_DEVELOPER, "SDL_GetWindowDisplayIndex() failed: %s\\n", SDL_GetError() );\n\t\t}\n\t\telse\n\t\t\tdisplay = windowDisplay;\n')
+          # Android: bez trybu awaryjnego po "nieczystym" wyjsciu (proces jest zabijany) - tryb zawsze z linii polecen
+          rep('\tif( ri.Cvar_VariableIntegerValue( "com_abnormalExit" ) )\n',
+              '#ifdef __ANDROID__\n\tif( 0 )\n#else\n\tif( ri.Cvar_VariableIntegerValue( "com_abnormalExit" ) )\n#endif\n')
+          open(p, 'w').write(s)
+          EOF
+          for D in SP MP; do
+            python3 "$GITHUB_WORKSPACE/engine_patch.py" "$D/code/sdl/sdl_glimp.c" || { echo "::error::patch sdl_glimp.c ($D) nie pasuje do zrodel"; exit 1; }
+          done
+          # Android: domyslne handlery sygnalow (crash trafia do logcat)
+          sed -i '/signal( SIG\(ILL\|FPE\|SEGV\), Sys_SigHandler );/d' SP/code/sys/sys_main.c MP/code/sys/sys_main.c
+
+          # Android: proces gry jest zabijany razem z aktywnoscia (albo przez system), wiec plik PID i flaga
+          # com_abnormalExit zostaja po kazdym wyjsciu -> "safe video settings" (640x480 w oknie, czarny ekran).
+          # Wylaczamy oba mechanizmy (jak w repo 3DsbsRTCW).
+          for D in SP MP; do
+            sed -i 's|^void Sys_InitPIDFile( const char \*gamedir ) {$|&\n#ifdef __ANDROID__\n\treturn;\n#endif|' "$D/code/sys/sys_main.c"
+            grep -A3 '^void Sys_InitPIDFile' "$D/code/sys/sys_main.c" | grep -q '__ANDROID__' || { echo "::error::patch Sys_InitPIDFile ($D) nie pasuje do zrodel"; exit 1; }
+          done
+
+          # stdout/stderr silnika -> logcat (tag RTCW)
+          cat > "$GITHUB_WORKSPACE/logshim.c" <<'EOF'
+          #include <android/log.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          #include <unistd.h>
+          static int pfd[2];
+          static void *pump(void *a)
+          {
+              char buf[1024], line[1024];
+              int len = 0;
+              ssize_t n, i;
+              while ((n = read(pfd[0], buf, sizeof buf)) > 0) {
+                  for (i = 0; i < n; i++) {
+                      char ch = buf[i];
+                      if (ch == '\n' || len >= (int)sizeof(line) - 1) {
+                          line[len] = 0;
+                          if (len) __android_log_write(ANDROID_LOG_INFO, "RTCW", line);
+                          len = 0;
+                          if (ch != '\n') line[len++] = ch;
+                      } else line[len++] = ch;
+                  }
+              }
+              return 0;
+          }
+          __attribute__((constructor)) static void rtcw_logshim(void)
+          {
+              pthread_t t;
+              setvbuf(stdout, 0, _IOLBF, 0);
+              setvbuf(stderr, 0, _IONBF, 0);
+              if (pipe(pfd) < 0) return;
+              dup2(pfd[1], 1);
+              dup2(pfd[1], 2);
+              pthread_create(&t, 0, pump, 0);
+              pthread_detach(t);
+          }
+          EOF
+
+          build_engine() {
+            D="$1"; LIBNAME="$2"; L=$(echo "$D" | tr 'A-Z' 'a-z')
+            cd "$GITHUB_WORKSPACE/$D"
+            rm -rf build
+            set +e
+            make -k -j"$(nproc)" PLATFORM=linux ARCH=arm64 CC="$CCX" CXX="$CXXX" \
+              BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 \
+              USE_OPENAL=0 USE_CURL=0 USE_CODEC_VORBIS=0 USE_VOIP=0 USE_MUMBLE=0 USE_FREETYPE=0 \
+              USE_INTERNAL_LIBS=1 USE_LOCAL_HEADERS=0 USE_RENDERER_DLOPEN=0 \
+              SDL_CFLAGS="-I$SDL/include" SDL_LIBS="-L$SDLLIBS -lSDL2" \
+              2>&1 | tee "$GITHUB_WORKSPACE/make-$D.log"
+            set -e
+            # koncowy link pod Linuxa ma prawo sie nie udac - liczą sie bledy kompilacji
+            if grep -E ':[0-9]+:[0-9]+: (fatal )?error' "$GITHUB_WORKSPACE/make-$D.log"; then
+              echo "::error::Blad kompilacji w $D (patrz make-$D.log)"; exit 1
+            fi
+            B=$(ls -d build/release-linux-* | head -1)
+            # Makefile buduje tez wariant rend2 (drugi renderer) - bierzemy tylko klasyczny
+            OBJS=$(find "$B" -name '*.o' -not -path "$B/ded/*" -not -path "$B/main/*" -not -path "$B/rend2/*" -not -path "$B/client_rend2/*")
+            test -n "$OBJS"
+            echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
+            find "$B" -maxdepth 1 -type d
+            "$TC/aarch64-linux-android24-clang" -fPIC -c "$GITHUB_WORKSPACE/logshim.c" -o "$OUT/logshim.o"
+            set +e
+            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS "$OUT/logshim.o" \
+              -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
+              -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
+            LINKRC=${PIPESTATUS[0]}
+            set -e
+            if [ "$LINKRC" != "0" ]; then echo "::error::Link lib$LIBNAME.so nie powiodl sie (link-$D.log)"; tail -40 "$GITHUB_WORKSPACE/link-$D.log"; exit 1; fi
+            nm -D "$OUT/lib$LIBNAME.so" > "$GITHUB_WORKSPACE/syms-$D.txt"
+            if ! grep -q ' T SDL_main' "$GITHUB_WORKSPACE/syms-$D.txt"; then
+              echo "::error::Brak SDL_main w lib$LIBNAME.so (sys_main.c nie dolaczyl SDL.h?)"; grep -n ' T main' "$GITHUB_WORKSPACE/syms-$D.txt" || true; exit 1
+            fi
+            echo "U (niezdefiniowane, nie z libc/SDL/GL):"; grep ' U ' "$GITHUB_WORKSPACE/syms-$D.txt" | grep -v -E 'SDL_|gl[A-Z]|__android|@' | head -30 || true
+            # moduly gry (.so) -> assets
+            mkdir -p "$GITHUB_WORKSPACE/gamelibs/$L"
+            cp "$B"/main/*.so "$GITHUB_WORKSPACE/gamelibs/$L/"
+            ls -l "$GITHUB_WORKSPACE/gamelibs/$L"
+            cd "$GITHUB_WORKSPACE"
+          }
+
+          build_engine SP wolfsp
+          build_engine MP wolfmp
+          grep -rn "ARCH_STRING" --include=*.c SP/code/sys MP/code/sys 2>/dev/null | head -5 || true
+
+      - name: Generate Android project
+        run: |
+          set -e
+          P="$GITHUB_WORKSPACE/androidproj"
+          J="$P/app/src/main/java/com/rtcw/android"
+          mkdir -p "$J" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/jniLibs/arm64-v8a" "$P/app/src/main/assets/gamelibs" "$P/app/src/main/res/drawable" "$P/app/src/main/res/values" "$P/app/src/main/res/mipmap-anydpi" "$P/app/src/main/res/mipmap-anydpi-v26"
+
+          cp "$GITHUB_WORKSPACE"/SDL/android-project/app/src/main/java/org/libsdl/app/*.java "$P/app/src/main/java/org/libsdl/app/"
+          JL="$P/app/src/main/jniLibs/arm64-v8a"
+          cp "$GITHUB_WORKSPACE"/SDL/out/libs/arm64-v8a/libSDL2.so "$JL/"
+          cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JL/"
+          cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$JL/"
+          cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$P/app/src/main/assets/gamelibs/"
+
+          cat > "$P/settings.gradle" <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'rtcw-android'
+          include ':app'
+          EOF
+          cat > "$P/build.gradle" <<'EOF'
+          plugins { id 'com.android.application' version '8.3.2' apply false }
+          EOF
+          cat > "$P/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=false
+          EOF
+          cat > "$P/app/build.gradle" <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.rtcw.android'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.rtcw.android'
+                  minSdk 24
+                  targetSdk 28
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+              packaging { jniLibs { useLegacyPackaging = true } }
+              lint { abortOnError false }
+          }
+          EOF
+          cat > "$P/app/src/main/res/values/colors.xml" <<'EOF'
+          <resources>
+              <color name="rtcw_bg">#101315</color>
+              <color name="rtcw_panel">#1B2225</color>
+              <color name="rtcw_amber">#D69A3A</color>
+          </resources>
+          EOF
+          cat > "$P/app/src/main/res/mipmap-anydpi/ic_launcher.xml" <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#101315" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+          </vector>
+          EOF
+          cat > "$P/app/src/main/res/drawable/ic_launcher_foreground.xml" <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+          </vector>
+          EOF
+          cat > "$P/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/rtcw_bg"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+
+          cat > "$P/app/src/main/AndroidManifest.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <application
+                  android:label="RTCW"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:extractNativeLibs="true"
+                  android:requestLegacyExternalStorage="true">
+                  <activity android:name=".LauncherActivity" android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".GameActivity" android:exported="false"
+                      android:process=":game"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density|navigation" />
+              </application>
+          </manifest>
+          EOF
+
+          # ---------------- GameActivity ----------------
+          cat > "$J/GameActivity.java" <<'EOF'
+          package com.rtcw.android;
+
+          import android.app.AlertDialog;
+          import android.os.Bundle;
+          import android.os.Process;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.Toast;
+          import android.widget.RelativeLayout;
+          import android.view.SurfaceView;
+          import android.graphics.Point;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.util.ArrayList;
+
+          /**
+           * Aktywnosc gry. Dziala w OSOBNYM procesie (":game", patrz manifest) i ZAWSZE konczy proces
+           * razem z aktywnoscia - silnik ma stan statyczny, ktorego nie da sie zainicjowac drugi raz
+           * w tym samym procesie (czarny ekran przy ponownym uruchomieniu).
+           */
+          public class GameActivity extends SDLActivity implements TouchPad.Listener {
+              private static final int S_MENU = 0;
+              private static final int S_GAME = 1;
+              private static final int S_EDIT = 2;
+
+              private interface KeyPicked {
+                  void picked(String label, int code);
+              }
+
+              private TouchPad pad;
+              private Button toggle, gyroBtn, kbBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+              private int state = S_MENU;
+              private boolean pl = true;
+
+              private final ArrayList<String> keyLabels = new ArrayList<>();
+              private final ArrayList<Integer> keyCodes = new ArrayList<>();
+
+              private String t(String a, String b) {
+                  return pl ? a : b;
+              }
+
+              @Override
+              protected String[] getLibraries() {
+                  boolean mp = getIntent().getBooleanExtra("mp", false);
+                  return new String[] { "c++_shared", "SDL2", "GL", mp ? "wolfmp" : "wolfsp" };
+              }
+
+              @Override
+              protected String[] getArguments() {
+                  String a = getIntent().getStringExtra("args");
+                  if (a == null || a.trim().isEmpty()) return new String[0];
+                  return a.trim().split("\\s+");
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  hideSystemUi();
+                  pl = getSharedPreferences("launcher", MODE_PRIVATE).getString("lang", "pl").equals("pl");
+                  int[] vp = applyRenderSize();
+
+                  if (getIntent().getBooleanExtra("touch", true)) {
+                      buildKeys();
+                      addOverlay();
+                      if (vp != null) pad.setViewport(vp[0], vp[1], vp[2], vp[3]);
+                      // start od razu w mapie (+map ...) = tryb GRA, w przeciwnym razie MENU
+                      String args = getIntent().getStringExtra("args");
+                      boolean goGame = args != null && args.toLowerCase().matches("(?s).*(^|\\s)\\+(map|devmap|spmap|spdevmap|load)\\s.*");
+                      applyState(goGame ? S_GAME : S_MENU);
+                  }
+              }
+
+              private void hideSystemUi() {
+                  final int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                      | View.SYSTEM_UI_FLAG_FULLSCREEN
+                      | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                      | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                  getWindow().getDecorView().setSystemUiVisibility(flags);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideSystemUi();
+              }
+
+              private SurfaceView findSurface(View view) {
+                  if (view instanceof SurfaceView) return (SurfaceView) view;
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          SurfaceView found = findSurface(group.getChildAt(i));
+                          if (found != null) return found;
+                      }
+                  }
+                  return null;
+              }
+
+              /**
+               * Silnik renderuje do bufora o wybranej rozdzielczosci (np. 640x480),
+               * a SurfaceView pozostaje dopasowany do calego ekranu. Android skaluje
+               * bufor sprzetowo do rozmiaru widoku. Czarne pasy sa opcjonalne.
+               */
+              private int[] applyRenderSize() {
+                  int rw = getIntent().getIntExtra("resW", 0);
+                  int rh = getIntent().getIntExtra("resH", 0);
+                  if (rw <= 0 || rh <= 0) return null;
+
+                  SurfaceView sv = findSurface(SDLActivity.getContentView());
+                  if (sv == null) return null;
+                  sv.getHolder().setFixedSize(rw, rh);
+
+                  if (!(sv.getParent() instanceof ViewGroup)) return null;
+                  ViewGroup parent = (ViewGroup) sv.getParent();
+                  boolean keepAspect = getIntent().getBooleanExtra("keepAr", false);
+
+                  Point p = new Point();
+                  getWindowManager().getDefaultDisplay().getRealSize(p);
+                  int scrW = Math.max(p.x, p.y);
+                  int scrH = Math.min(p.x, p.y);
+
+                  if (!keepAspect) {
+                      ViewGroup.LayoutParams lp = sv.getLayoutParams();
+                      lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                      lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                      if (lp instanceof FrameLayout.LayoutParams) {
+                          ((FrameLayout.LayoutParams) lp).gravity = Gravity.CENTER;
+                      } else if (lp instanceof RelativeLayout.LayoutParams) {
+                          RelativeLayout.LayoutParams rp = (RelativeLayout.LayoutParams) lp;
+                          rp.addRule(RelativeLayout.CENTER_IN_PARENT);
+                      }
+                      sv.setLayoutParams(lp);
+                      return null;
+                  }
+
+                  float scale = Math.min(scrW / (float) rw, scrH / (float) rh);
+                  int vw = Math.max(1, Math.round(rw * scale));
+                  int vh = Math.max(1, Math.round(rh * scale));
+                  if (parent instanceof FrameLayout) {
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(vw, vh, Gravity.CENTER);
+                      sv.setLayoutParams(lp);
+                  } else if (parent instanceof RelativeLayout) {
+                      RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(vw, vh);
+                      lp.addRule(RelativeLayout.CENTER_IN_PARENT);
+                      sv.setLayoutParams(lp);
+                  } else {
+                      // Nieznany kontener: bez ryzyka malego okna zostaw pelny ekran.
+                      ViewGroup.LayoutParams lp = sv.getLayoutParams();
+                      lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                      lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                      sv.setLayoutParams(lp);
+                      return null;
+                  }
+                  if (Math.abs(vw - scrW) < 3 && Math.abs(vh - scrH) < 3) return null;
+                  return new int[] { (scrW - vw) / 2, (scrH - vh) / 2, vw, vh };
+              }
+
+              @Override
+              protected void onDestroy() {
+                  // zabezpieczenie: gdyby silnik sie zawiesil przy zamykaniu, proces i tak zginie
+                  new Thread(() -> {
+                      try {
+                          Thread.sleep(2500);
+                      } catch (Exception e) {
+                          // ignoruj
+                      }
+                      Process.killProcess(Process.myPid());
+                  }).start();
+
+                  try {
+                      super.onDestroy();   // wysyla "quit" do silnika (zapis konfiguracji) i czeka na jego watek
+                  } finally {
+                      Process.killProcess(Process.myPid());
+                  }
+              }
+
+              // ------------------------------------------------------------- lista klawiszy
+
+              private void addKey(String label, int code) {
+                  keyLabels.add(label);
+                  keyCodes.add(code);
+              }
+
+              private void buildKeys() {
+                  addKey(t("OGIEŃ (lewy przycisk myszy)", "FIRE (left mouse button)"), TouchPad.K_FIRE);
+                  addKey(t("CELUJ (prawy przycisk myszy)", "AIM (right mouse button)"), TouchPad.K_MOUSE2);
+                  addKey(t("MYSZ3 (środkowy przycisk)", "MOUSE3 (middle button)"), TouchPad.K_MOUSE3);
+                  addKey(t("GYRO (włącz/wyłącz żyroskop)", "GYRO (toggle gyroscope)"), TouchPad.K_GYRO);
+                  addKey(t("G-HOLD (żyroskop tylko gdy przytrzymasz)", "G-HOLD (gyroscope only while held)"), TouchPad.K_GYRO_HOLD);
+                  addKey(t("SPACJA", "SPACE"), KeyEvent.KEYCODE_SPACE);
+                  addKey("ENTER", KeyEvent.KEYCODE_ENTER);
+                  addKey("TAB", KeyEvent.KEYCODE_TAB);
+                  addKey("ESC", KeyEvent.KEYCODE_ESCAPE);
+                  addKey("SHIFT", KeyEvent.KEYCODE_SHIFT_LEFT);
+                  addKey("CTRL", KeyEvent.KEYCODE_CTRL_LEFT);
+                  addKey("ALT", KeyEvent.KEYCODE_ALT_LEFT);
+                  addKey("BACKSPACE", KeyEvent.KEYCODE_DEL);
+                  addKey(t("~ (konsola)", "~ (console)"), KeyEvent.KEYCODE_GRAVE);
+                  for (int i = 0; i < 26; i++) {
+                      addKey(String.valueOf((char) ('A' + i)), KeyEvent.KEYCODE_A + i);
+                  }
+                  for (int i = 0; i <= 9; i++) {
+                      addKey(String.valueOf(i), KeyEvent.KEYCODE_0 + i);
+                  }
+                  for (int i = 1; i <= 12; i++) {
+                      addKey("F" + i, KeyEvent.KEYCODE_F1 + i - 1);
+                  }
+                  addKey("↑", KeyEvent.KEYCODE_DPAD_UP);
+                  addKey("↓", KeyEvent.KEYCODE_DPAD_DOWN);
+                  addKey("←", KeyEvent.KEYCODE_DPAD_LEFT);
+                  addKey("→", KeyEvent.KEYCODE_DPAD_RIGHT);
+                  addKey("[", KeyEvent.KEYCODE_LEFT_BRACKET);
+                  addKey("]", KeyEvent.KEYCODE_RIGHT_BRACKET);
+                  addKey("-", KeyEvent.KEYCODE_MINUS);
+                  addKey("=", KeyEvent.KEYCODE_EQUALS);
+                  addKey(",", KeyEvent.KEYCODE_COMMA);
+                  addKey(".", KeyEvent.KEYCODE_PERIOD);
+                  addKey("/", KeyEvent.KEYCODE_SLASH);
+                  addKey(";", KeyEvent.KEYCODE_SEMICOLON);
+                  addKey("'", KeyEvent.KEYCODE_APOSTROPHE);
+                  addKey("\\", KeyEvent.KEYCODE_BACKSLASH);
+                  addKey("PGUP", KeyEvent.KEYCODE_PAGE_UP);
+                  addKey("PGDN", KeyEvent.KEYCODE_PAGE_DOWN);
+                  addKey("HOME", KeyEvent.KEYCODE_MOVE_HOME);
+                  addKey("END", KeyEvent.KEYCODE_MOVE_END);
+                  addKey("INSERT", KeyEvent.KEYCODE_INSERT);
+                  addKey("DELETE", KeyEvent.KEYCODE_FORWARD_DEL);
+              }
+
+              private static String shortLabel(String l) {
+                  int i = l.indexOf(' ');
+                  return i > 0 ? l.substring(0, i) : l;
+              }
+
+              private void showKeyDialog(final KeyPicked cb) {
+                  new AlertDialog.Builder(this)
+                      .setTitle(t("Wybierz klawisz", "Pick a key"))
+                      .setItems(keyLabels.toArray(new String[0]), (dlg, which) ->
+                          cb.picked(shortLabel(keyLabels.get(which)), keyCodes.get(which)))
+                      .show();
+              }
+
+              // ---------------------------------------------------------------- interfejs
+
+              private Button makeBarButton(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setTextSize(12);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setAlpha(0.8f);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private void addOverlay() {
+                  FrameLayout overlay = new FrameLayout(this);
+
+                  pad = new TouchPad(this);
+                  pad.setListener(this);
+
+                  overlay.addView(pad, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  toggle = makeBarButton(t("GRA", "PLAY"), v ->
+                      applyState(state == S_GAME ? S_MENU : S_GAME));
+
+                  gyroBtn = makeBarButton("", v -> {
+                      if (!pad.hasGyro()) {
+                          Toast.makeText(this, t("Brak żyroskopu w tym urządzeniu", "No gyroscope on this device"),
+                              Toast.LENGTH_SHORT).show();
+                      } else {
+                          pad.setGyroOn(!pad.isGyroOn());
+                      }
+                  });
+
+                  // pokazuje klawiature ekranowa (tekst trafia do konsoli, czatu, pol w menu)
+                  kbBtn = makeBarButton(t("KLAWIATURA", "KEYBOARD"), v ->
+                      SDLActivity.showTextInput(0, 0, 100, 100));
+
+                  optBtn = makeBarButton(t("OPCJE", "OPTIONS"), v -> showOptions());
+
+                  editBtn = makeBarButton(t("UKŁAD", "LAYOUT"), v -> {
+                      pad.setEditGame(true);
+                      switchBtn.setText(t("UKŁAD: GRA", "LAYOUT: GAME"));
+                      applyState(S_EDIT);
+                  });
+
+                  addBtn = makeBarButton(t("+ DODAJ", "+ ADD"), v ->
+                      showKeyDialog((label, code) -> pad.addButton(label, code)));
+
+                  switchBtn = makeBarButton(t("UKŁAD: GRA", "LAYOUT: GAME"), v -> {
+                      pad.setEditGame(!pad.isEditGame());
+                      switchBtn.setText(pad.isEditGame() ? t("UKŁAD: GRA", "LAYOUT: GAME") : t("UKŁAD: MENU", "LAYOUT: MENU"));
+                  });
+
+                  resetBtn = makeBarButton("RESET", v -> pad.resetLayout());
+
+                  doneBtn = makeBarButton(t("GOTOWE", "DONE"), v -> applyState(S_MENU));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.addView(toggle);
+                  bar.addView(gyroBtn);
+                  bar.addView(kbBtn);
+                  bar.addView(optBtn);
+                  bar.addView(editBtn);
+                  bar.addView(addBtn);
+                  bar.addView(switchBtn);
+                  bar.addView(resetBtn);
+                  bar.addView(doneBtn);
+
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                  overlay.addView(bar, lp);
+
+                  addContentView(overlay, new ViewGroup.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              private void updateGyroBtn() {
+                  if (gyroBtn == null || pad == null) return;
+                  gyroBtn.setText(t("ŻYRO: ", "GYRO: ") + (pad.isGyroOn() ? "ON" : "OFF"));
+              }
+
+              @Override
+              public void onGyroChanged(boolean on) {
+                  runOnUiThread(this::updateGyroBtn);
+              }
+
+              private void setVisible(View v, boolean show) {
+                  v.setVisibility(show ? View.VISIBLE : View.GONE);
+              }
+
+              private void applyState(int s) {
+                  state = s;
+
+                  pad.setEditMode(s == S_EDIT);
+                  pad.setMenuMode(s != S_GAME);
+
+                  toggle.setText(s == S_GAME ? "MENU" : t("GRA", "PLAY"));
+
+                  setVisible(toggle, s != S_EDIT);
+                  setVisible(gyroBtn, s == S_GAME);
+                  updateGyroBtn();
+                  setVisible(kbBtn, s == S_MENU);
+                  setVisible(optBtn, s == S_MENU);
+                  setVisible(editBtn, s == S_MENU);
+                  setVisible(addBtn, s == S_EDIT);
+                  setVisible(switchBtn, s == S_EDIT);
+                  setVisible(resetBtn, s == S_EDIT);
+                  setVisible(doneBtn, s == S_EDIT);
+
+                  if (s != S_MENU) {
+                      // ukryj klawiature ekranowa (COMMAND_TEXTEDIT_HIDE = 3)
+                      SDLActivity.sendMessage(3, 1);
+                  }
+              }
+
+              private void seek(String title, int max, int cur, final java.util.function.IntConsumer cb) {
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(max);
+                  sb.setProgress(Math.max(0, Math.min(max, cur)));
+                  sb.setPadding(48, 48, 48, 48);
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar s, int pr, boolean user) {
+                          cb.accept(pr);
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar s) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar s) {
+                      }
+                  });
+                  new AlertDialog.Builder(this).setTitle(title).setView(sb)
+                      .setPositiveButton("OK", (d, w) -> pad.saveSettings()).show();
+              }
+
+              private String onoff(boolean b) {
+                  return b ? t("WŁ.", "ON") : t("WYŁ.", "OFF");
+              }
+
+              private void showOptions() {
+                  final String[] items = {
+                      t("Przezroczystość przycisków", "Button opacity"),
+                      t("Czułość rozglądania", "Look sensitivity"),
+                      t("Czułość żyroskopu", "Gyro sensitivity"),
+                      t("Żyroskop: odwróć oś pionową: ", "Gyro: invert vertical axis: ") + onoff(pad.isGyroInvY()),
+                      t("Żyroskop: odwróć oś poziomą: ", "Gyro: invert horizontal axis: ") + onoff(pad.isGyroInvX()),
+                      t("Rozmiar przycisków", "Button size"),
+                      t("Rozmiar joysticka", "Joystick size"),
+                      t("Joystick pływający: ", "Floating joystick: ") + onoff(pad.isFloatJoy()),
+                      t("Auto-bieg (joystick do oporu): ", "Auto-sprint (stick to the edge): ") + onoff(pad.isAutoRun()),
+                      t("Wibracja przy dotyku: ", "Haptic feedback: ") + onoff(pad.isHaptic()),
+                      t("Wolniejsze rozglądanie przy celowaniu: ", "Slower look while aiming: ") + onoff(pad.isAdsSlow())
+                  };
+                  new AlertDialog.Builder(this).setItems(items, (d, w) -> {
+                      switch (w) {
+                          case 0:
+                              seek(items[0], 90, (int) (pad.getAlpha2() * 100) - 10,
+                                  v -> pad.setAlpha2((v + 10) / 100f));
+                              break;
+                          case 1:
+                              seek(items[1], 40, (int) ((pad.getSens() - 0.25f) * 20),
+                                  v -> pad.setSens(0.25f + v / 20f));
+                              break;
+                          case 2:
+                              seek(items[2], 49, (int) ((pad.getGyroSens() - 0.1f) * 10),
+                                  v -> pad.setGyroSens(0.1f + v / 10f));
+                              break;
+                          case 3:
+                              pad.setGyroInvY(!pad.isGyroInvY());
+                              showOptions();
+                              break;
+                          case 4:
+                              pad.setGyroInvX(!pad.isGyroInvX());
+                              showOptions();
+                              break;
+                          case 5:
+                              seek(items[5], 100, (int) ((pad.getBtnScale() - 0.6f) * 100),
+                                  v -> pad.setBtnScale(0.6f + v / 100f));
+                              break;
+                          case 6:
+                              seek(items[6], 100, (int) ((pad.getJoyScale() - 0.6f) * 100),
+                                  v -> pad.setJoyScale(0.6f + v / 100f));
+                              break;
+                          case 7:
+                              pad.setFloatJoy(!pad.isFloatJoy());
+                              showOptions();
+                              break;
+                          case 8:
+                              pad.setAutoRun(!pad.isAutoRun());
+                              showOptions();
+                              break;
+                          case 9:
+                              pad.setHaptic(!pad.isHaptic());
+                              showOptions();
+                              break;
+                          default:
+                              pad.setAdsSlow(!pad.isAdsSlow());
+                              showOptions();
+                              break;
+                      }
+                  }).show();
+              }
+
+              @Override
+              public void onEsc() {
+                  runOnUiThread(() -> {
+                      // ESC zawsze wraca do trybu MENU (nawigacja po menu gry)
+                      if (state != S_MENU) applyState(S_MENU);
+                  });
+              }
+
+              @Override
+              public void onEditTap(final int index) {
+                  runOnUiThread(() -> {
+                      String[] items = {
+                          t("Większy", "Bigger"), t("Mniejszy", "Smaller"),
+                          t("Zmień klawisz", "Change key"),
+                          pad.isToggle(index)
+                              ? t("Tryb: PRZEŁĄCZNIK (zmień na przytrzymanie)", "Mode: TOGGLE (switch to hold)")
+                              : t("Tryb: PRZYTRZYMANIE (zmień na przełącznik)", "Mode: HOLD (switch to toggle)"),
+                          t("Usuń", "Delete")
+                      };
+                      new AlertDialog.Builder(this)
+                          .setTitle(t("Przycisk: ", "Button: ") + pad.buttonLabel(index))
+                          .setItems(items, (dlg, which) -> {
+                              if (which == 0) {
+                                  pad.resizeButton(index, 6);
+                              } else if (which == 1) {
+                                  pad.resizeButton(index, -6);
+                              } else if (which == 2) {
+                                  showKeyDialog((label, code) -> pad.setButtonKey(index, label, code));
+                              } else if (which == 3) {
+                                  pad.setToggle(index, !pad.isToggle(index));
+                              } else {
+                                  pad.removeButton(index);
+                              }
+                          })
+                          .show();
+                  });
+              }
+          }
+          EOF
+
+          # ---------------- TouchPad (sterowanie jak w quake2 android.yml) ----------------
+          cat > "$J/TouchPad.java" <<'EOF'
+          package com.rtcw.android;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.view.HapticFeedbackConstants;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.Surface;
+          import android.view.View;
+          import android.view.WindowManager;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * Nakladka dotykowa (uklad jak w Quake2 android.yml):
+           *  - tryb GRA:  joystick (WASD), przyciski, rozgladanie przesuwaniem palca po prawej stronie ekranu
+           *  - tryb MENU: strzalki + ENTER + ESC, a dotkniecie gdziekolwiek = klikniecie myszka w menu gry
+           *  - tryb EDYCJI: przeciaganie, rozmiar, zmiana klawisza, dodawanie i usuwanie przyciskow
+           */
+          public class TouchPad extends View implements SensorEventListener {
+              public interface Listener {
+                  void onEsc();
+
+                  void onEditTap(int index);
+
+                  void onGyroChanged(boolean on);
+              }
+
+              // kody "klawiszy" myszy w ukladzie przyciskow (reszta = Android KeyEvent keycode)
+              public static final int K_FIRE = 0;     // lewy przycisk myszy
+              public static final int K_MOUSE2 = -2;  // prawy przycisk myszy
+              public static final int K_MOUSE3 = -3;  // srodkowy przycisk myszy
+              public static final int K_GYRO = -10;       // przycisk: wlacz/wylacz zyroskop
+              public static final int K_GYRO_HOLD = -11;  // przycisk: zyroskop dziala tylko gdy przytrzymany
+              private static final float GYRO_COUNTS_PER_DEG = 9.1f;  // ~1:1 przy domyslnym sensitivity 5 i m_yaw 0.022
+
+              private static final int LAYOUT_VER = 4;
+
+              private static final int[] KC = {
+                  KeyEvent.KEYCODE_W,
+                  KeyEvent.KEYCODE_A,
+                  KeyEvent.KEYCODE_S,
+                  KeyEvent.KEYCODE_D
+              };
+
+              private static class Btn {
+                  String label;
+                  int key;           // keycode, 0 = MOUSE1, -2 = MOUSE2, -3 = MOUSE3
+                  float fx, fy;      // pozycja jako ulamek ekranu
+                  float rdp;         // promien w dp
+                  float cx, cy, r;   // pozycja i promien w pikselach
+                  int pointer = -1;
+                  float lastX, lastY;
+                  boolean toggle;    // tryb przelacznika (klik = wcisniete, kolejny klik = puszczone)
+                  boolean latched;
+
+                  Btn(String label, int key, float fx, float fy, float rdp) {
+                      this.label = label;
+                      this.key = key;
+                      this.fx = fx;
+                      this.fy = fy;
+                      this.rdp = rdp;
+                  }
+              }
+
+              private final float dp;
+              private final SharedPreferences prefs;
+              private final boolean pl;
+              private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint basePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint editRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              private final ArrayList<Btn> gameBtns = new ArrayList<>();
+              private final ArrayList<Btn> menuBtns = new ArrayList<>();
+              private boolean menuMode = true;
+              private boolean editMode = false;
+              private boolean editGame = true;
+              private Listener listener;
+              private final boolean[] ks = new boolean[4];
+
+              private float alpha = 0.5f;   // przezroczystosc nakladki (0.1 - 1.0)
+              private float sens = 1.0f;    // czulosc rozgladania
+              private float gyroSens = 1.0f;
+              private boolean gyroOn, gyroHold, gyroInvX, gyroInvY;
+              private float btnScale = 1.0f, joyScale = 1.0f;
+              private boolean floatJoy, autoRun, haptic = true, adsSlow = true;
+              private boolean autoShift;
+              private SensorManager sm;
+              private Sensor gyroSensor, gravSensor;
+              private boolean sensorsOn, gvOk;
+              private long gyroLastTs;
+              private final float[] gv = new float[3];
+
+              private int sw = 1, sh = 1;
+              private float vpl, vpt, vpw, vph;   // prostokat obrazu gry (przy czarnych pasach); 0 = caly ekran
+              private float joyFx, joyFy;
+              private float joyCx, joyCy, joyR;
+              private int movePtr = -1;
+              private float mx, my;
+
+              private int lookPtr = -1;
+              private float lookLastX, lookLastY;
+              private float accX, accY;
+
+              // klikniecie myszka w menu
+              private int menuPtr = -1;
+              private float menuLastX, menuLastY, menuAccX, menuAccY;
+              private int mouseMask = 0;
+
+              // edycja ukladu
+              private Btn dragBtn;
+              private boolean dragJoy;
+              private boolean moved;
+              private float dragOffX, dragOffY, downX, downY;
+
+              public TouchPad(Context ctx) {
+                  super(ctx);
+                  dp = ctx.getResources().getDisplayMetrics().density;
+                  prefs = ctx.getSharedPreferences("touch", Context.MODE_PRIVATE);
+                  pl = ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).getString("lang", "pl").equals("pl");
+                  alpha = prefs.getFloat("alpha2", 0.5f);
+                  sens = prefs.getFloat("sens2", 1.0f);
+                  gyroSens = prefs.getFloat("gyro_sens", 1.0f);
+                  gyroOn = prefs.getBoolean("gyro_on", false);
+                  gyroInvX = prefs.getBoolean("gyro_invx", false);
+                  gyroInvY = prefs.getBoolean("gyro_invy", false);
+                  btnScale = prefs.getFloat("btn_scale", 1.0f);
+                  joyScale = prefs.getFloat("joy_scale", 1.0f);
+                  floatJoy = prefs.getBoolean("float_joy", false);
+                  autoRun = prefs.getBoolean("auto_run", false);
+                  haptic = prefs.getBoolean("haptic", true);
+                  adsSlow = prefs.getBoolean("ads_slow", true);
+
+                  sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
+                  if (sm != null) {
+                      gyroSensor = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                      gravSensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY);
+                      if (gravSensor == null) gravSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  }
+                  if (gyroSensor == null) gyroOn = false;
+
+                  ring.setStyle(Paint.Style.STROKE);
+                  ring.setStrokeWidth(2.5f * dp);
+
+                  editRing.setStyle(Paint.Style.STROKE);
+                  editRing.setStrokeWidth(3f * dp);
+                  editRing.setColor(0xFFFFCC00);
+
+                  basePaint.setStyle(Paint.Style.STROKE);
+                  basePaint.setStrokeWidth(3f * dp);
+
+                  text.setColor(0xFFFFFFFF);
+                  text.setTextAlign(Paint.Align.CENTER);
+                  text.setTextSize(12 * dp);
+                  text.setFakeBoldText(true);
+              }
+
+              private String t(String a, String b) {
+                  return pl ? a : b;
+              }
+
+              public void setListener(Listener l) {
+                  listener = l;
+              }
+
+              private ArrayList<Btn> active() {
+                  return menuMode ? menuBtns : gameBtns;
+              }
+
+              private ArrayList<Btn> editList() {
+                  return editGame ? gameBtns : menuBtns;
+              }
+
+              // ---------------------------------------------------------------- ustawienia
+
+              public float getAlpha2() {
+                  return alpha;
+              }
+
+              public void setAlpha2(float a) {
+                  alpha = Math.max(0.1f, Math.min(1f, a));
+                  invalidate();
+              }
+
+              public float getSens() {
+                  return sens;
+              }
+
+              public void setSens(float s) {
+                  sens = Math.max(0.2f, Math.min(3f, s));
+              }
+
+              public void saveSettings() {
+                  prefs.edit().putFloat("alpha2", alpha).putFloat("sens2", sens)
+                      .putFloat("gyro_sens", gyroSens).putBoolean("gyro_on", gyroOn)
+                      .putBoolean("gyro_invx", gyroInvX).putBoolean("gyro_invy", gyroInvY)
+                      .putFloat("btn_scale", btnScale).putFloat("joy_scale", joyScale)
+                      .putBoolean("float_joy", floatJoy).putBoolean("auto_run", autoRun)
+                      .putBoolean("haptic", haptic).putBoolean("ads_slow", adsSlow).apply();
+              }
+
+              public float getGyroSens() {
+                  return gyroSens;
+              }
+
+              public void setGyroSens(float v) {
+                  gyroSens = Math.max(0.1f, Math.min(6f, v));
+              }
+
+              public boolean isGyroInvX() {
+                  return gyroInvX;
+              }
+
+              public void setGyroInvX(boolean v) {
+                  gyroInvX = v;
+                  saveSettings();
+              }
+
+              public boolean isGyroInvY() {
+                  return gyroInvY;
+              }
+
+              public void setGyroInvY(boolean v) {
+                  gyroInvY = v;
+                  saveSettings();
+              }
+
+              public float getBtnScale() {
+                  return btnScale;
+              }
+
+              public void setBtnScale(float v) {
+                  btnScale = clamp(v, 0.6f, 1.6f);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public float getJoyScale() {
+                  return joyScale;
+              }
+
+              public void setJoyScale(float v) {
+                  joyScale = clamp(v, 0.6f, 1.6f);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public boolean isFloatJoy() {
+                  return floatJoy;
+              }
+
+              public void setFloatJoy(boolean v) {
+                  floatJoy = v;
+                  saveSettings();
+              }
+
+              public boolean isAutoRun() {
+                  return autoRun;
+              }
+
+              public void setAutoRun(boolean v) {
+                  autoRun = v;
+                  if (!v) setAutoShift(false);
+                  saveSettings();
+              }
+
+              public boolean isHaptic() {
+                  return haptic;
+              }
+
+              public void setHaptic(boolean v) {
+                  haptic = v;
+                  saveSettings();
+              }
+
+              public boolean isAdsSlow() {
+                  return adsSlow;
+              }
+
+              public void setAdsSlow(boolean v) {
+                  adsSlow = v;
+                  saveSettings();
+              }
+
+              // ------------------------------------------------------------------ zyroskop
+
+              public boolean hasGyro() {
+                  return gyroSensor != null;
+              }
+
+              public boolean isGyroOn() {
+                  return gyroOn;
+              }
+
+              public void setGyroOn(boolean on) {
+                  if (on && gyroSensor == null) on = false;
+                  gyroOn = on;
+                  saveSettings();
+                  updateSensor();
+                  invalidate();
+                  if (listener != null) listener.onGyroChanged(on);
+              }
+
+              // zyroskop dziala tylko w trybie GRA (nie w menu, nie w edycji ukladu) i gdy okno ma fokus
+              private void updateSensor() {
+                  boolean want = sm != null && gyroSensor != null && (gyroOn || gyroHold)
+                      && !menuMode && !editMode && hasWindowFocus() && isAttachedToWindow();
+                  if (want == sensorsOn) return;
+                  sensorsOn = want;
+                  if (want) {
+                      gyroLastTs = 0;
+                      gvOk = false;
+                      sm.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
+                      if (gravSensor != null) sm.registerListener(this, gravSensor, SensorManager.SENSOR_DELAY_GAME);
+                  } else if (sm != null) {
+                      sm.unregisterListener(this);
+                  }
+              }
+
+              private int displayRotation() {
+                  try {
+                      WindowManager wm = (WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE);
+                      return wm.getDefaultDisplay().getRotation();
+                  } catch (Exception e) {
+                      return Surface.ROTATION_90;
+                  }
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor sensor, int accuracy) {
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent e) {
+                  int type = e.sensor.getType();
+                  if (type == Sensor.TYPE_GRAVITY) {
+                      gv[0] = e.values[0];
+                      gv[1] = e.values[1];
+                      gv[2] = e.values[2];
+                      gvOk = true;
+                      return;
+                  }
+                  if (type == Sensor.TYPE_ACCELEROMETER) {
+                      if (!gvOk) {
+                          gv[0] = e.values[0];
+                          gv[1] = e.values[1];
+                          gv[2] = e.values[2];
+                      } else {
+                          for (int i = 0; i < 3; i++) gv[i] = gv[i] * 0.9f + e.values[i] * 0.1f;
+                      }
+                      gvOk = true;
+                      return;
+                  }
+                  if (type != Sensor.TYPE_GYROSCOPE) return;
+
+                  long ts = e.timestamp;
+                  float dt = (ts - gyroLastTs) * 1e-9f;
+                  gyroLastTs = ts;
+                  if (dt <= 0f || dt > 0.1f) return;
+
+                  float wx = e.values[0];
+                  float wy = e.values[1];
+                  float wz = e.values[2];
+                  boolean r270 = displayRotation() == Surface.ROTATION_270;
+
+                  // obrot w prawo/lewo: skladowa wektora obrotu wzdluz pionu swiata (dziala tez gdy telefon jest pochylony)
+                  // gv = wektor "w gore" w ukladzie urzadzenia; obrot w lewo (przeciwnie do zegara patrzac z gory) = dodatni
+                  float yaw;
+                  float gn = (float) Math.sqrt(gv[0] * gv[0] + gv[1] * gv[1] + gv[2] * gv[2]);
+                  if (gvOk && gn > 1f) {
+                      yaw = -(wx * gv[0] + wy * gv[1] + wz * gv[2]) / gn;
+                  } else {
+                      yaw = r270 ? wx : -wx;
+                  }
+                  // przechylenie gora/dol: obrot wokol osi "prawo" ekranu
+                  float pitch = r270 ? -wy : wy;
+
+                  if (gyroInvX) yaw = -yaw;
+                  if (gyroInvY) pitch = -pitch;
+
+                  final float dead = 0.006f;   // rad/s - odfiltrowuje szum i dryf
+                  if (Math.abs(yaw) < dead) yaw = 0f;
+                  if (Math.abs(pitch) < dead) pitch = 0f;
+                  if (yaw == 0f && pitch == 0f) return;
+
+                  float k = 57.29578f * GYRO_COUNTS_PER_DEG * gyroSens * adsK() * dt;
+                  lookRaw(yaw * k, pitch * k);
+              }
+
+              private void setAutoShift(boolean on) {
+                  if (on == autoShift) return;
+                  autoShift = on;
+                  if (on) SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_SHIFT_LEFT);
+                  else SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_SHIFT_LEFT);
+              }
+
+              private void buzz() {
+                  if (!haptic) return;
+                  try {
+                      performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY,
+                          HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                  } catch (Exception ex) {
+                      // ignoruj
+                  }
+              }
+
+              private float adsK() {
+                  return (adsSlow && (mouseMask & MotionEvent.BUTTON_SECONDARY) != 0) ? 0.65f : 1f;
+              }
+
+              private void restoreJoy() {
+                  joyCx = joyFx * sw;
+                  joyCy = joyFy * sh;
+                  mx = joyCx;
+                  my = joyCy;
+              }
+
+              private static boolean isSpecial(int key) {
+                  return key <= -10;
+              }
+
+              private boolean isLatch(Btn b) {
+                  return b.toggle && !isSpecial(b.key);
+              }
+
+              private boolean isOn(Btn b) {
+                  return b.pointer >= 0 || b.latched || (b.key == K_GYRO && gyroOn);
+              }
+
+              public boolean isToggle(int i) {
+                  ArrayList<Btn> l = editList();
+                  return i >= 0 && i < l.size() && l.get(i).toggle;
+              }
+
+              public void setToggle(int i, boolean on) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.get(i).toggle = on;
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              // ---------------------------------------------------------------- tryby
+
+              // true = przyciski menu (strzalki, ENTER), dotyk poza nimi to klikniecie myszka w menu gry
+              // false = sterowanie w grze (joystick, ogien, rozgladanie)
+              public void setMenuMode(boolean m) {
+                  if (m == menuMode) return;
+                  releaseAll();
+                  menuMode = m;
+                  updateSensor();
+                  invalidate();
+              }
+
+              public void setEditMode(boolean on) {
+                  if (on == editMode) return;
+                  releaseAll();
+                  editMode = on;
+                  dragBtn = null;
+                  dragJoy = false;
+                  updateSensor();
+                  invalidate();
+              }
+
+              public void setEditGame(boolean g) {
+                  editGame = g;
+                  dragBtn = null;
+                  dragJoy = false;
+                  invalidate();
+              }
+
+              public boolean isEditGame() {
+                  return editGame;
+              }
+
+              // ------------------------------------------------------- uklad przyciskow
+
+              private static String enc(String s) {
+                  return s.replace("%", "%25").replace(";", "%3B").replace("|", "%7C");
+              }
+
+              private static String dec(String s) {
+                  return s.replace("%7C", "|").replace("%3B", ";").replace("%25", "%");
+              }
+
+              private Btn mk(String label, int key, float cxPx, float cyPx, float rdp) {
+                  return new Btn(label, key, cxPx / sw, cyPx / sh, rdp);
+              }
+
+              private void buildDefaults(boolean game) {
+                  float d = dp;
+                  float w = sw;
+                  float h = sh;
+
+                  if (game) {
+                      gameBtns.clear();
+                      gameBtns.add(mk(t("OGIEŃ", "FIRE"), K_FIRE, w - 110 * d, h - 130 * d, 58));
+                      gameBtns.add(mk(t("CELUJ", "AIM"), K_MOUSE2, w - 115 * d, h - 245 * d, 34));
+                      gameBtns.add(mk(t("SKOK", "JUMP"), KeyEvent.KEYCODE_SPACE, w - 210 * d, h - 95 * d, 40));
+                      gameBtns.add(mk(t("KUC", "DUCK"), KeyEvent.KEYCODE_C, w - 210 * d, h - 190 * d, 36));
+                      gameBtns.add(mk(t("UŻYJ", "USE"), KeyEvent.KEYCODE_ENTER, w - 305 * d, h - 160 * d, 32));
+                      gameBtns.add(mk(t("PRZEŁ.", "RELOAD"), KeyEvent.KEYCODE_R, w - 310 * d, h - 70 * d, 30));
+                      gameBtns.add(mk(t("BIEG", "RUN"), KeyEvent.KEYCODE_SHIFT_LEFT, 235 * d, h - 55 * d, 30));
+                      gameBtns.add(mk(t("BROŃ+", "WEAP+"), KeyEvent.KEYCODE_RIGHT_BRACKET, 140 * d, h - 280 * d, 32));
+                      gameBtns.add(mk(t("BROŃ−", "WEAP−"), KeyEvent.KEYCODE_LEFT_BRACKET, 55 * d, h - 280 * d, 32));
+                      gameBtns.add(mk("TAB", KeyEvent.KEYCODE_TAB, 50 * d, 48 * d, 28));
+                      gameBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
+                      addQuickButtons(gameBtns);
+                      addGyroButton(gameBtns);
+                  } else {
+                      // czysty profil menu: strzalki + ENTER + ESC
+                      // reszta ekranu = lewy przycisk myszy (wybieranie pozycji w menu gry)
+                      menuBtns.clear();
+                      float pcx = 110 * d;
+                      float pcy = h - 110 * d;
+                      menuBtns.add(mk("↑", KeyEvent.KEYCODE_DPAD_UP, pcx, pcy - 58 * d, 28));
+                      menuBtns.add(mk("↓", KeyEvent.KEYCODE_DPAD_DOWN, pcx, pcy + 58 * d, 28));
+                      menuBtns.add(mk("←", KeyEvent.KEYCODE_DPAD_LEFT, pcx - 58 * d, pcy, 28));
+                      menuBtns.add(mk("→", KeyEvent.KEYCODE_DPAD_RIGHT, pcx + 58 * d, pcy, 28));
+                      menuBtns.add(mk("ENTER", KeyEvent.KEYCODE_ENTER, w - 95 * d, h - 110 * d, 48));
+                      menuBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 30));
+                  }
+              }
+
+              // szybki zapis / szybkie wczytanie (F5 / F9, w launcherze wiazane do "savegame quicksave" / "loadgame quicksave")
+              private void addQuickButtons(ArrayList<Btn> list) {
+                  float d = dp;
+                  list.add(mk("QSAVE", KeyEvent.KEYCODE_F5, sw - 125 * d, 48 * d, 28));
+                  list.add(mk("QLOAD", KeyEvent.KEYCODE_F9, sw - 200 * d, 48 * d, 28));
+              }
+
+              // przycisk wlaczajacy / wylaczajacy zyroskop (mozna go przesunac w edytorze ukladu)
+              private void addGyroButton(ArrayList<Btn> list) {
+                  list.add(mk("GYRO", K_GYRO, sw - 275 * dp, 48 * dp, 28));
+              }
+
+              public void setViewport(float l, float t, float w, float h) {
+                  vpl = l;
+                  vpt = t;
+                  vpw = w;
+                  vph = h;
+              }
+
+              private float vpL() {
+                  return vpw > 0 ? vpl : 0;
+              }
+
+              private float vpT() {
+                  return vph > 0 ? vpt : 0;
+              }
+
+              private float vpW() {
+                  return vpw > 0 ? vpw : sw;
+              }
+
+              private float vpH() {
+                  return vph > 0 ? vph : sh;
+              }
+
+              private void loadLayout(boolean game) {
+                  ArrayList<Btn> list = game ? gameBtns : menuBtns;
+                  list.clear();
+
+                  if (game) {
+                      joyFx = 110 * dp / sw;
+                      joyFy = (sh - 130 * dp) / sh;
+                  }
+
+                  boolean ok = false;
+                  String s = null;
+                  int ver = prefs.getInt("pad_ver", 0);
+                  if (ver >= 1 && ver <= LAYOUT_VER) {
+                      s = prefs.getString(game ? "pad_game" : "pad_menu", null);
+                  }
+
+                  if (s != null) {
+                      try {
+                          for (String e : s.split(";")) {
+                              if (e.isEmpty()) continue;
+                              String[] p = e.split("\\|");
+                              Btn nb = new Btn(dec(p[0]), Integer.parseInt(p[1]),
+                                  Float.parseFloat(p[2]), Float.parseFloat(p[3]),
+                                  Float.parseFloat(p[4]));
+                              nb.toggle = p.length > 5 && p[5].equals("1");
+                              list.add(nb);
+                          }
+                          ok = true;
+                      } catch (Exception ex) {
+                          list.clear();
+                      }
+                  }
+
+                  if (!ok) buildDefaults(game);
+
+                  if (game && ok) {
+                      String j = prefs.getString("pad_joy", null);
+                      if (j != null) {
+                          try {
+                              String[] p = j.split("\\|");
+                              joyFx = Float.parseFloat(p[0]);
+                              joyFy = Float.parseFloat(p[1]);
+                          } catch (Exception ex) {
+                              // zostaje pozycja domyslna
+                          }
+                      }
+                  }
+                  if (game && ok && ver < LAYOUT_VER) {
+                      if (ver < 2) addQuickButtons(list);
+                      boolean hasGyroBtn = false;
+                      for (Btn b : list) {
+                          if (b.key == K_GYRO) hasGyroBtn = true;
+                      }
+                      if (!hasGyroBtn) addGyroButton(list);
+                      // przycisk UZYJ: domyslnie ENTER (zapisane uklady: tylko nietkniete UZYJ/USE z klawiszem E)
+                      if (ver < 4) {
+                          for (Btn b : list) {
+                              if (b.key == KeyEvent.KEYCODE_E && (b.label.equals("UŻYJ") || b.label.equals("USE"))) {
+                                  b.key = KeyEvent.KEYCODE_ENTER;
+                              }
+                          }
+                      }
+                      saveLayout(true);
+                  }
+              }
+
+              private void saveLayout(boolean game) {
+                  ArrayList<Btn> list = game ? gameBtns : menuBtns;
+                  StringBuilder sb = new StringBuilder();
+                  for (Btn b : list) {
+                      if (sb.length() > 0) sb.append(';');
+                      sb.append(enc(b.label)).append('|').append(b.key).append('|')
+                          .append(b.fx).append('|').append(b.fy).append('|').append(b.rdp)
+                          .append('|').append(b.toggle ? 1 : 0);
+                  }
+                  SharedPreferences.Editor ed = prefs.edit();
+                  ed.putInt("pad_ver", LAYOUT_VER);
+                  ed.putString(game ? "pad_game" : "pad_menu", sb.toString());
+                  if (game) ed.putString("pad_joy", joyFx + "|" + joyFy);
+                  ed.apply();
+              }
+
+              private void layoutPx() {
+                  for (Btn b : gameBtns) place(b);
+                  for (Btn b : menuBtns) place(b);
+                  joyR = 68 * dp * joyScale;
+                  joyCx = joyFx * sw;
+                  joyCy = joyFy * sh;
+                  mx = joyCx;
+                  my = joyCy;
+              }
+
+              private void place(Btn b) {
+                  b.cx = b.fx * sw;
+                  b.cy = b.fy * sh;
+                  b.r = b.rdp * dp * btnScale;
+              }
+
+              private static float clamp(float v, float lo, float hi) {
+                  return v < lo ? lo : (v > hi ? hi : v);
+              }
+
+              public void addButton(String label, int key) {
+                  Btn b = new Btn(label, key, 0.5f, 0.5f, 32);
+                  place(b);
+                  editList().add(b);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void resetLayout() {
+                  SharedPreferences.Editor ed = prefs.edit();
+                  ed.remove(editGame ? "pad_game" : "pad_menu");
+                  if (editGame) ed.remove("pad_joy");
+                  ed.apply();
+                  loadLayout(editGame);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public String buttonLabel(int i) {
+                  ArrayList<Btn> l = editList();
+                  return (i >= 0 && i < l.size()) ? l.get(i).label : "";
+              }
+
+              public void resizeButton(int i, float deltaDp) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  Btn b = l.get(i);
+                  b.rdp = clamp(b.rdp + deltaDp, 18, 90);
+                  place(b);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void setButtonKey(int i, String label, int key) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.get(i).label = label;
+                  l.get(i).key = key;
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              public void removeButton(int i) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.remove(i);
+                  saveLayout(editGame);
+                  invalidate();
+              }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  sw = Math.max(1, w);
+                  sh = Math.max(1, h);
+                  loadLayout(true);
+                  loadLayout(false);
+                  layoutPx();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (!hasFocus) releaseAll();
+                  updateSensor();
+              }
+
+              @Override
+              protected void onAttachedToWindow() {
+                  super.onAttachedToWindow();
+                  updateSensor();
+              }
+
+              @Override
+              protected void onDetachedFromWindow() {
+                  sensorsOn = true;   // wymusza wyrejestrowanie
+                  gyroHold = false;
+                  boolean g = gyroOn;
+                  gyroOn = false;
+                  updateSensor();
+                  gyroOn = g;
+                  super.onDetachedFromWindow();
+              }
+
+              // ----------------------------------------------------------- sterowanie
+
+              private static boolean isMouse(int key) {
+                  return key == K_FIRE || key == K_MOUSE2 || key == K_MOUSE3;
+              }
+
+              private static int mouseBit(int key) {
+                  if (key == K_MOUSE2) return MotionEvent.BUTTON_SECONDARY;
+                  if (key == K_MOUSE3) return MotionEvent.BUTTON_TERTIARY;
+                  return MotionEvent.BUTTON_PRIMARY;
+              }
+
+              // SDL liczy przyciski jako maske: DOWN = nowe bity, UP = bity ktore zniknely z maski
+              private void mouseDown(int bit) {
+                  mouseMask |= bit;
+                  SDLActivity.onNativeMouse(mouseMask, MotionEvent.ACTION_DOWN, 0f, 0f, true);
+              }
+
+              private void mouseUp(int bit) {
+                  mouseMask &= ~bit;
+                  SDLActivity.onNativeMouse(mouseMask, MotionEvent.ACTION_UP, 0f, 0f, true);
+              }
+
+              private void press(Btn b) {
+                  if (b.key == K_GYRO) {
+                      setGyroOn(!gyroOn);
+                      return;
+                  }
+                  if (b.key == K_GYRO_HOLD) {
+                      gyroHold = true;
+                      updateSensor();
+                      return;
+                  }
+                  if (isMouse(b.key)) {
+                      mouseDown(mouseBit(b.key));
+                  } else {
+                      SDLActivity.onNativeKeyDown(b.key);
+                  }
+              }
+
+              private void release(Btn b) {
+                  if (b.key == K_GYRO) return;
+                  if (b.key == K_GYRO_HOLD) {
+                      gyroHold = false;
+                      updateSensor();
+                      return;
+                  }
+                  if (isMouse(b.key)) {
+                      mouseUp(mouseBit(b.key));
+                  } else {
+                      SDLActivity.onNativeKeyUp(b.key);
+                      if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) {
+                          listener.onEsc();
+                      }
+                  }
+              }
+
+              private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
+                  boolean[] n = {w, a, s, d};
+                  if (!w && !a && !s && !d) setAutoShift(false);
+                  for (int i = 0; i < 4; i++) {
+                      if (n[i] != ks[i]) {
+                          ks[i] = n[i];
+                          if (n[i]) SDLActivity.onNativeKeyDown(KC[i]);
+                          else SDLActivity.onNativeKeyUp(KC[i]);
+                      }
+                  }
+              }
+
+              private void updateMoveFromStick(float x, float y) {
+                  float dx = x - joyCx;
+                  float dy = y - joyCy;
+                  float dist = (float) Math.sqrt(dx * dx + dy * dy);
+
+                  if (dist > joyR) {
+                      dx = dx * joyR / dist;
+                      dy = dy * joyR / dist;
+                  }
+
+                  mx = joyCx + dx;
+                  my = joyCy + dy;
+
+                  float dead = 0.22f;
+                  float nx = dx / joyR;
+                  float ny = dy / joyR;
+
+                  setMoveKeys(ny < -dead, nx < -dead, ny > dead, nx > dead);
+
+                  if (autoRun) {
+                      float mag = (float) Math.sqrt(nx * nx + ny * ny);
+                      setAutoShift(ny < -0.6f && mag > (autoShift ? 0.85f : 0.97f));
+                  }
+              }
+
+              private void look(float dx, float dy) {
+                  float k = sens * adsK();
+                  lookRaw(dx * k, dy * k);
+              }
+
+              private void lookRaw(float dx, float dy) {
+                  accX += dx;
+                  accY += dy;
+                  int ix = (int) accX;
+                  int iy = (int) accY;
+                  if (ix != 0 || iy != 0) {
+                      accX -= ix;
+                      accY -= iy;
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, ix, iy, true);
+                  }
+              }
+
+              // Menu RTCW przesuwa kursor WZGLEDNIE (1 px myszy = 1 jednostka ukladu 640x480, kursor jest
+              // przycinany do krawedzi). Dlatego: "dom" w lewy gorny rog, dojazd do punktu dotyku, klik.
+              private void menuDown(int id, float x, float y) {
+                  menuPtr = id;
+                  SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, -800f, -600f, true);
+                  SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE,
+                      Math.round(clamp(x - vpL(), 0, vpW()) * 640f / vpW()),
+                      Math.round(clamp(y - vpT(), 0, vpH()) * 480f / vpH()), true);
+                  menuLastX = x;
+                  menuLastY = y;
+                  menuAccX = 0;
+                  menuAccY = 0;
+                  mouseDown(MotionEvent.BUTTON_PRIMARY);
+              }
+
+              private void menuMove(float x, float y) {
+                  menuAccX += (x - menuLastX) * 640f / vpW();
+                  menuAccY += (y - menuLastY) * 480f / vpH();
+                  menuLastX = x;
+                  menuLastY = y;
+                  int ix = (int) menuAccX;
+                  int iy = (int) menuAccY;
+                  if (ix != 0 || iy != 0) {
+                      menuAccX -= ix;
+                      menuAccY -= iy;
+                      SDLActivity.onNativeMouse(mouseMask, MotionEvent.ACTION_MOVE, ix, iy, true);
+                  }
+              }
+
+              // zwraca true, jesli dotyk zostal "zuzyty" przez nasze sterowanie
+              private boolean down(int id, float x, float y) {
+                  for (Btn b : active()) {
+                      float dx = x - b.cx;
+                      float dy = y - b.cy;
+                      if (b.pointer < 0 && dx * dx + dy * dy <= b.r * b.r) {
+                          b.pointer = id;
+                          b.lastX = x;
+                          b.lastY = y;
+                          buzz();
+                          if (isLatch(b)) {
+                              b.latched = !b.latched;
+                              if (b.latched) press(b);
+                              else release(b);
+                          } else {
+                              press(b);
+                          }
+                          return true;
+                      }
+                  }
+
+                  // w menu: kazde dotkniecie poza przyciskami = lewy przycisk myszy
+                  if (menuMode) {
+                      if (menuPtr < 0) menuDown(id, x, y);
+                      return true;
+                  }
+
+                  float dx = x - joyCx;
+                  float dy = y - joyCy;
+                  if (movePtr < 0 && dx * dx + dy * dy <= (joyR + 40 * dp) * (joyR + 40 * dp)) {
+                      movePtr = id;
+                      updateMoveFromStick(x, y);
+                      return true;
+                  }
+
+                  // joystick pływający: dotyk w lewej czesci ekranu ustawia srodek joysticka pod palcem
+                  if (floatJoy && movePtr < 0 && x < sw * 0.40f) {
+                      joyCx = clamp(x, joyR * 0.6f, sw * 0.40f);
+                      joyCy = clamp(y, joyR * 0.6f, sh - joyR * 0.6f);
+                      mx = joyCx;
+                      my = joyCy;
+                      movePtr = id;
+                      updateMoveFromStick(x, y);
+                      return true;
+                  }
+
+                  // rozgladanie - prawa strona ekranu
+                  if (lookPtr < 0 && x > sw * 0.42f) {
+                      lookPtr = id;
+                      lookLastX = x;
+                      lookLastY = y;
+                  }
+                  return true;
+              }
+
+              private void move(int id, float x, float y) {
+                  for (Btn b : active()) {
+                      if (b.pointer == id) {
+                          // trzymasz OGIEN (lub CELUJ) i ten sam palec przesuwa kamere
+                          if (isMouse(b.key) && !menuMode) {
+                              look(x - b.lastX, y - b.lastY);
+                              b.lastX = x;
+                              b.lastY = y;
+                          }
+                          return;
+                      }
+                  }
+
+                  if (menuMode) {
+                      if (id == menuPtr) menuMove(x, y);
+                      return;
+                  }
+
+                  if (id == movePtr) {
+                      updateMoveFromStick(x, y);
+                      return;
+                  }
+
+                  if (id == lookPtr) {
+                      look(x - lookLastX, y - lookLastY);
+                      lookLastX = x;
+                      lookLastY = y;
+                  }
+              }
+
+              private void up(int id) {
+                  for (Btn b : active()) {
+                      if (b.pointer == id) {
+                          b.pointer = -1;
+                          if (!isLatch(b)) release(b);
+                      }
+                  }
+
+                  if (id == movePtr) {
+                      movePtr = -1;
+                      restoreJoy();
+                      setMoveKeys(false, false, false, false);
+                  }
+
+                  if (id == lookPtr) {
+                      lookPtr = -1;
+                  }
+
+                  if (id == menuPtr) {
+                      menuPtr = -1;
+                      mouseUp(MotionEvent.BUTTON_PRIMARY);
+                  }
+              }
+
+              public void releaseAll() {
+                  List<ArrayList<Btn>> all = new ArrayList<>();
+                  all.add(gameBtns);
+                  all.add(menuBtns);
+                  for (ArrayList<Btn> arr : all) {
+                      for (Btn b : arr) {
+                          if (b.pointer >= 0) {
+                              b.pointer = -1;
+                              if (!isLatch(b)) release(b);
+                          }
+                          if (b.latched) {
+                              b.latched = false;
+                              release(b);
+                          }
+                      }
+                  }
+                  movePtr = -1;
+                  lookPtr = -1;
+                  if (menuPtr >= 0) {
+                      menuPtr = -1;
+                      mouseUp(MotionEvent.BUTTON_PRIMARY);
+                  }
+                  if (mouseMask != 0) {
+                      mouseMask = 0;
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
+                  }
+                  restoreJoy();
+                  setMoveKeys(false, false, false, false);
+                  setAutoShift(false);
+                  gyroHold = false;
+                  updateSensor();
+                  invalidate();
+              }
+
+              // ---------------------------------------------------------------- edycja
+
+              private boolean editTouch(MotionEvent e) {
+                  float x = e.getX();
+                  float y = e.getY();
+
+                  switch (e.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN: {
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+
+                          ArrayList<Btn> list = editList();
+                          for (int i = list.size() - 1; i >= 0; i--) {
+                              Btn b = list.get(i);
+                              float dx = x - b.cx;
+                              float dy = y - b.cy;
+                              float rr = b.r + 6 * dp;
+                              if (dx * dx + dy * dy <= rr * rr) {
+                                  dragBtn = b;
+                                  dragOffX = x - b.cx;
+                                  dragOffY = y - b.cy;
+                                  break;
+                              }
+                          }
+
+                          if (dragBtn == null && editGame) {
+                              float dx = x - joyCx;
+                              float dy = y - joyCy;
+                              if (dx * dx + dy * dy <= joyR * joyR) {
+                                  dragJoy = true;
+                                  dragOffX = x - joyCx;
+                                  dragOffY = y - joyCy;
+                              }
+                          }
+
+                          downX = x;
+                          downY = y;
+                          break;
+                      }
+                      case MotionEvent.ACTION_MOVE: {
+                          if (dragBtn != null || dragJoy) {
+                              float mdx = x - downX;
+                              float mdy = y - downY;
+                              if (!moved && mdx * mdx + mdy * mdy > (10 * dp) * (10 * dp)) {
+                                  moved = true;
+                              }
+                              if (moved) {
+                                  float nx = clamp(x - dragOffX, 0, sw);
+                                  float ny = clamp(y - dragOffY, 0, sh);
+                                  if (dragBtn != null) {
+                                      dragBtn.cx = nx;
+                                      dragBtn.cy = ny;
+                                      dragBtn.fx = nx / sw;
+                                      dragBtn.fy = ny / sh;
+                                  } else {
+                                      joyCx = nx;
+                                      joyCy = ny;
+                                      joyFx = nx / sw;
+                                      joyFy = ny / sh;
+                                      mx = joyCx;
+                                      my = joyCy;
+                                  }
+                              }
+                          }
+                          break;
+                      }
+                      case MotionEvent.ACTION_UP: {
+                          if (dragBtn != null || dragJoy) {
+                              if (moved) {
+                                  saveLayout(editGame);
+                              } else if (dragBtn != null && listener != null) {
+                                  listener.onEditTap(editList().indexOf(dragBtn));
+                              }
+                          }
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+                          break;
+                      }
+                      case MotionEvent.ACTION_CANCEL: {
+                          dragBtn = null;
+                          dragJoy = false;
+                          moved = false;
+                          break;
+                      }
+                      default:
+                          break;
+                  }
+
+                  invalidate();
+                  return true;
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent e) {
+                  if (editMode) return editTouch(e);
+
+                  int idx = e.getActionIndex();
+                  switch (e.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN:
+                      case MotionEvent.ACTION_POINTER_DOWN:
+                          down(e.getPointerId(idx), e.getX(idx), e.getY(idx));
+                          break;
+                      case MotionEvent.ACTION_MOVE:
+                          for (int i = 0; i < e.getPointerCount(); i++) {
+                              move(e.getPointerId(i), e.getX(i), e.getY(i));
+                          }
+                          break;
+                      case MotionEvent.ACTION_UP:
+                      case MotionEvent.ACTION_POINTER_UP:
+                          up(e.getPointerId(idx));
+                          break;
+                      case MotionEvent.ACTION_CANCEL:
+                          releaseAll();
+                          break;
+                      default:
+                          break;
+                  }
+                  invalidate();
+                  return true;
+              }
+
+              // ---------------------------------------------------------------- rysowanie
+
+              private int fade(int argb) {
+                  int a = Math.min(255, (int) (((argb >>> 24) & 0xFF) * alpha * 2f));
+                  return (a << 24) | (argb & 0xFFFFFF);
+              }
+
+              private void drawBtn(Canvas c, Btn b, boolean pressed, boolean edit) {
+                  int col;
+                  if (edit) {
+                      col = (b == dragBtn) ? 0xAAFFFF00 : 0x55FFFFFF;
+                  } else if (b.key == K_FIRE) {
+                      col = pressed ? 0xCCFF2222 : 0x88CC3333;
+                  } else if (b.key == K_GYRO || b.key == K_GYRO_HOLD) {
+                      col = pressed ? 0xCC22CC55 : 0x55FFFFFF;
+                  } else {
+                      col = pressed ? 0x99FF4444 : 0x55FFFFFF;
+                  }
+                  fill.setStyle(Paint.Style.FILL);
+                  fill.setColor(edit ? col : fade(col));
+                  c.drawCircle(b.cx, b.cy, b.r, fill);
+
+                  if (!edit) {
+                      ring.setColor(fade(0x88FFFFFF));
+                      c.drawCircle(b.cx, b.cy, b.r, ring);
+                  }
+
+                  int len = Math.max(1, b.label.length());
+                  text.setTextSize(Math.min(b.r * 0.5f, 2.2f * b.r / len));
+                  text.setColor(edit ? 0xFFFFFFFF : fade(0xFFFFFFFF));
+                  c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+
+                  if (edit) c.drawCircle(b.cx, b.cy, b.r, editRing);
+
+                  if (edit && b.toggle) {
+                      text.setTextSize(Math.max(10 * dp, b.r * 0.35f));
+                      text.setColor(0xFFFFFF00);
+                      c.drawText("T", b.cx + b.r * 0.62f, b.cy - b.r * 0.45f, text);
+                  }
+              }
+
+              private void drawStick(Canvas c, boolean edit) {
+                  float kr = 28 * dp;
+                  float kx = edit ? joyCx : mx;
+                  float ky = edit ? joyCy : my;
+                  boolean act = movePtr >= 0 && !edit;
+
+                  if (edit) {
+                      c.drawCircle(joyCx, joyCy, joyR, editRing);
+                  } else {
+                      basePaint.setColor(fade(0x66AAAAAA));
+                      c.drawCircle(joyCx, joyCy, joyR, basePaint);
+                      ring.setColor(fade(0x88FFFFFF));
+                      c.drawCircle(joyCx, joyCy, joyR * 0.35f, ring);
+                  }
+
+                  fill.setStyle(Paint.Style.FILL);
+                  fill.setColor(edit ? 0x66FFFFFF : fade(act ? 0x88FFFFFF : 0x44FFFFFF));
+                  c.drawCircle(kx, ky, kr, fill);
+                  if (edit) {
+                      text.setTextSize(12 * dp);
+                      text.setColor(0xFFFFFFFF);
+                      c.drawText("STICK", joyCx, joyCy + text.getTextSize() / 3, text);
+                  }
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  if (editMode) {
+                      if (editGame) drawStick(c, true);
+                      for (Btn b : editList()) drawBtn(c, b, false, true);
+                      text.setTextSize(12 * dp);
+                      text.setColor(0xFFFFFFFF);
+                      c.drawText(t("Przeciągnij = przenieś   Dotknij = opcje   [", "Drag = move   Tap = options   [")
+                          + (editGame ? t("układ GRA", "GAME layout") : t("układ MENU", "MENU layout")) + "]",
+                          sw / 2f, 100 * dp, text);
+                      return;
+                  }
+
+                  if (!menuMode) drawStick(c, false);
+
+                  for (Btn b : active()) {
+                      drawBtn(c, b, isOn(b), false);
+                  }
+              }
+          }
+          EOF
+
+          # ---------------- LauncherActivity ----------------
+          cat > "$J/LauncherActivity.java" <<'EOF'
+          package com.rtcw.android;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.text.InputType;
+          import android.text.InputFilter;
+          import android.app.Dialog;
+          import android.view.Gravity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.graphics.LinearGradient;
+          import android.graphics.Shader;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.AdapterView;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileReader;
+          import java.io.InputStreamReader;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class LauncherActivity extends Activity {
+              // Skalowanie obrazu: silnik dostaje r_mode -1 + r_customwidth/height = wybrana rozdzielczosc, a GameActivity
+              // ustawia powierzchni SDL staly rozmiar o tych samych wymiarach (Android skaluje ja sprzetowo na caly ekran).
+              // Obie wartosci MUSZA byc identyczne - inaczej obraz laduje w rogu (viewport != powierzchnia).
+              SharedPreferences sp;
+              boolean pl;
+              Spinner spMode, spRes, spGfx;
+              EditText etFov, etArgs, etName, etW, etH;
+              CheckBox cbTouch, cbNative, cbKeepAr;
+              SeekBar sbLook, sbGyro;
+              SharedPreferences tp;   // ustawienia sterowania dotykowego (te same co w OPCJACH w grze)
+              LinearLayout box, customRow;
+              TextView status;
+              volatile int copiedCount = 0;
+
+              String t(String a, String b) { return pl ? a : b; }
+              File base() { return new File(getFilesDir(), "rtcw"); }
+
+              @Override protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  sp = getSharedPreferences("launcher", 0);
+                  pl = sp.getString("lang", "pl").equals("pl");
+                  // Jednorazowa migracja: domyslnie rozciagamy render do pelnego ekranu.
+                  if (sp.getInt("launcher_ui_version", 0) < 2) {
+                      sp.edit().putBoolean("keepAr", false).putInt("launcher_ui_version", 2).apply();
+                  }
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setFillViewport(true);
+                  sv.setBackgroundColor(Color.rgb(7, 11, 16));
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(18), dp(18), dp(18), dp(30));
+                  box.setBackgroundColor(Color.rgb(7, 11, 16));
+                  sv.addView(box, new ScrollView.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(sv);
+
+                  // Autorska ilustracja zamku, mgly i ksiezyca rysowana w Canvasie,
+                  // wiec launcher nie wymaga pobierania dodatkowych obrazkow.
+                  box.addView(new BannerArt(this), new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(176)));
+
+                  TextView title = new TextView(this);
+                  title.setText("RETURN TO CASTLE WOLFENSTEIN");
+                  title.setTextSize(23);
+                  title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                  title.setTextColor(Color.rgb(240, 218, 174));
+                  title.setPadding(dp(2), dp(15), dp(2), dp(2));
+                  title.setLetterSpacing(0.035f);
+                  box.addView(title);
+
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("ANDROID FIELD TERMINAL   •   SINGLEPLAYER / MULTIPLAYER");
+                  subtitle.setTextSize(10);
+                  subtitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  subtitle.setTextColor(Color.rgb(155, 169, 178));
+                  subtitle.setPadding(dp(2), 0, dp(2), dp(16));
+                  subtitle.setLetterSpacing(0.08f);
+                  box.addView(subtitle);
+
+                  Button bl = new Button(this);
+                  bl.setText(pl ? "◎  JĘZYK: POLSKI  /  ENGLISH" : "◎  LANGUAGE: ENGLISH  /  POLSKI");
+                  bl.setOnClickListener(v -> { sp.edit().putString("lang", pl ? "en" : "pl").apply(); recreate(); });
+                  box.addView(bl);
+
+                  label(t("BAZA DANYCH GRY", "GAME DATA"));
+                  TextView info = new TextView(this);
+                  info.setText(t("Pliki gry PK3 umieść w folderze:\n", "Place the game PK3 files in:\n") + base() + "/main");
+                  info.setTextSize(12);
+                  info.setPadding(dp(14), dp(12), dp(14), dp(12));
+                  info.setBackground(panel(Color.rgb(17, 26, 34), Color.rgb(64, 86, 97)));
+                  box.addView(info);
+
+                  Button imp = new Button(this);
+                  imp.setText(t("▣  IMPORTUJ PLIKI PK3 Z FOLDERU…", "▣  IMPORT PK3 FILES FROM FOLDER…"));
+                  imp.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1));
+                  box.addView(imp);
+
+                  status = new TextView(this);
+                  status.setText("");
+                  status.setTextSize(11);
+                  status.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  status.setBackground(panel(Color.rgb(13, 20, 27), Color.rgb(47, 66, 75)));
+                  box.addView(status);
+
+                  label(t("KONFIGURACJA ROZGRYWKI", "GAME SETUP"));
+                  label(t("Tryb gry", "Game mode"));
+                  spMode = spin(new String[] { t("Jeden gracz (SP)", "Singleplayer (SP)"), "Multiplayer (MP)" }, "mode");
+                  label(t("Nick gracza (multiplayer)", "Player name (multiplayer)"));
+                  etName = edit(t("np. Szeregowy", "e.g. Private"), "pname", false);
+                  etName.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
+
+                  label(t("OBRAZ I WYDAJNOŚĆ", "DISPLAY & PERFORMANCE"));
+                  label(t("Rozdzielczość renderowania", "Render resolution"));
+                  spRes = spin(resItems(), "res");
+                  customRow = new LinearLayout(this);
+                  customRow.setOrientation(LinearLayout.HORIZONTAL);
+                  customRow.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView wl = new TextView(this);
+                  wl.setText("W: ");
+                  etW = new EditText(this);
+                  etW.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  etW.setMinEms(4);
+                  etW.setText(sp.getString("resW", "800"));
+                  TextView hl = new TextView(this);
+                  hl.setText("     H: ");
+                  etH = new EditText(this);
+                  etH.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  etH.setMinEms(4);
+                  etH.setText(sp.getString("resH", "600"));
+                  customRow.addView(wl);
+                  customRow.addView(etW);
+                  customRow.addView(hl);
+                  customRow.addView(etH);
+                  box.addView(customRow);
+                  cbKeepAr = check(t("Zachowaj proporcje obrazu (czarne pasy)", "Keep image aspect ratio (black bars)"), "keepAr", false);
+                  spRes.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          customRow.setVisibility(pos == 4 ? View.VISIBLE : View.GONE);
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> p) { }
+                  });
+                  customRow.setVisibility(spRes.getSelectedItemPosition() == 4 ? View.VISIBLE : View.GONE);
+                  label(t("Jakość grafiki", "Graphics quality"));
+                  spGfx = spin(new String[] { t("Niska", "Low"), t("Średnia", "Medium"), t("Wysoka", "High") }, "gfx");
+                  label("FOV");
+                  etFov = edit("90", "fov", true);
+
+                  label(t("STEROWANIE", "CONTROLS"));
+                  tp = getSharedPreferences("touch", 0);
+                  sbLook = slider(t("Czułość rozglądania (dotyk)", "Look sensitivity (touch)"), 40,
+                      Math.round((tp.getFloat("sens2", 1.0f) - 0.25f) * 20), p -> 0.25f + p / 20f);
+                  sbGyro = slider(t("Czułość żyroskopu", "Gyro sensitivity"), 49,
+                      Math.round((tp.getFloat("gyro_sens", 1.0f) - 0.1f) * 10), p -> 0.1f + p / 10f);
+                  cbTouch = check(t("Sterowanie dotykowe", "Touch controls"), "touch", true);
+                  cbNative = check(t("MP: natywne moduły gry (szybciej, nie na serwerach pure)", "MP: native game modules (faster, not on pure servers)"), "native", false);
+
+                  label(t("DODATKOWE USTAWIENIA", "ADVANCED"));
+                  label(t("Dodatkowe argumenty (np. +map mp_base)", "Extra arguments (e.g. +map mp_base)"));
+                  etArgs = edit("", "args", false);
+
+                  Button cfgBtn = new Button(this);
+                  cfgBtn.setText(t("⚙  EDYTOR CFG (WOLFCONFIG / AUTOEXEC)", "⚙  CONFIG EDITOR (WOLFCONFIG / AUTOEXEC)"));
+                  cfgBtn.setOnClickListener(v -> cfgMenu());
+                  box.addView(cfgBtn);
+
+                  Button go = new Button(this);
+                  go.setTag("primary");
+                  go.setText(t("▶  URUCHOM GRĘ", "▶  LAUNCH GAME"));
+                  go.setTextSize(18);
+                  go.setOnClickListener(v -> start());
+                  box.addView(go);
+
+                  Button lg = new Button(this);
+                  lg.setText(t("▤  POKAŻ LOG (PO AWARII)", "▤  SHOW LOG (AFTER CRASH)"));
+                  lg.setOnClickListener(v -> showLog());
+                  box.addView(lg);
+
+                  TextView hint = new TextView(this);
+                  hint.setText(t("640 × 480 oznacza niski bufor renderowania rozciągany sprzętowo na cały ekran. Odznacz „Zachowaj proporcje”, aby nie dodawać czarnych pasów. Ustawienia wolfconfig*.cfg mogą być nadpisywane przez grę — trwałe zmiany wpisuj do autoexec.cfg.",
+                                 "640 × 480 uses a low-resolution render buffer scaled by Android to fill the screen. Leave “Keep image aspect ratio” unchecked to avoid black bars. wolfconfig*.cfg changes may be overwritten by the game — put permanent settings in autoexec.cfg."));
+                  hint.setTextSize(11);
+                  hint.setTextColor(Color.rgb(144, 158, 168));
+                  hint.setPadding(dp(3), dp(18), dp(3), dp(8));
+                  box.addView(hint);
+
+                  getWindow().setStatusBarColor(Color.rgb(7, 11, 16));
+                  getWindow().setNavigationBarColor(Color.rgb(7, 11, 16));
+                  getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  styleLauncher(box);
+              }
+
+              private int dp(float value) {
+                  return Math.round(value * getResources().getDisplayMetrics().density);
+              }
+
+              private class BannerArt extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  BannerArt(Context context) { super(context); setLayerType(View.LAYER_TYPE_SOFTWARE, null); }
+
+                  private void color(Canvas c, int col) {
+                      paint.setShader(null);
+                      paint.setColor(col);
+                      paint.setStyle(Paint.Style.FILL);
+                  }
+
+                  @Override protected void onDraw(Canvas canvas) {
+                      super.onDraw(canvas);
+                      float w = getWidth(), h = getHeight(), d = getResources().getDisplayMetrics().density;
+                      RectF card = new RectF(0, 0, w, h);
+                      canvas.save();
+                      Path clip = new Path();
+                      clip.addRoundRect(card, 18 * d, 18 * d, Path.Direction.CW);
+                      canvas.clipPath(clip);
+
+                      paint.setShader(new LinearGradient(0, 0, w, h,
+                          new int[] { 0xFF101D2A, 0xFF263541, 0xFF0B1119 }, null, Shader.TileMode.CLAMP));
+                      canvas.drawRect(card, paint);
+                      paint.setShader(null);
+
+                      // Ksiegawe, blade swiatlo ksiezyca i pasma mgly.
+                      paint.setShader(new android.graphics.RadialGradient(w * .77f, h * .30f, h * .28f,
+                          new int[] { 0x66D9D4BB, 0x22C7C4B9, 0x000B1119 }, null, Shader.TileMode.CLAMP));
+                      canvas.drawCircle(w * .77f, h * .30f, h * .28f, paint);
+                      paint.setShader(null);
+                      color(canvas, 0xFFD8D0B8);
+                      canvas.drawCircle(w * .77f, h * .30f, h * .105f, paint);
+                      color(canvas, 0xFF9BA7A2);
+                      canvas.drawCircle(w * .80f, h * .265f, h * .095f, paint);
+
+                      // Dalekie wzgorza i las.
+                      paint.setColor(0xFF172631);
+                      Path hills = new Path();
+                      hills.moveTo(0, h * .72f); hills.lineTo(w * .18f, h * .58f);
+                      hills.lineTo(w * .34f, h * .72f); hills.lineTo(w * .53f, h * .56f);
+                      hills.lineTo(w * .72f, h * .74f); hills.lineTo(w, h * .58f);
+                      hills.lineTo(w, h); hills.lineTo(0, h); hills.close();
+                      canvas.drawPath(hills, paint);
+
+                      // Zamek: wieze, mury i ostre dachy.
+                      color(canvas, 0xFF080F17);
+                      float baseY = h * .88f;
+                      canvas.drawRect(w * .36f, h * .49f, w * .81f, baseY, paint);
+                      canvas.drawRect(w * .30f, h * .60f, w * .39f, baseY, paint);
+                      canvas.drawRect(w * .78f, h * .55f, w * .88f, baseY, paint);
+                      Path roof = new Path();
+                      roof.moveTo(w * .29f, h * .60f); roof.lineTo(w * .345f, h * .39f);
+                      roof.lineTo(w * .40f, h * .60f); roof.close(); canvas.drawPath(roof, paint);
+                      roof.reset(); roof.moveTo(w * .34f, h * .50f); roof.lineTo(w * .405f, h * .31f);
+                      roof.lineTo(w * .47f, h * .50f); roof.close(); canvas.drawPath(roof, paint);
+                      roof.reset(); roof.moveTo(w * .72f, h * .56f); roof.lineTo(w * .83f, h * .32f);
+                      roof.lineTo(w * .94f, h * .56f); roof.close(); canvas.drawPath(roof, paint);
+                      // Blankowane krenelaze.
+                      for (int i = 0; i < 5; i++) {
+                          float x = w * (.38f + i * .085f);
+                          canvas.drawRect(x, h * .45f, x + w * .035f, h * .51f, paint);
+                      }
+                      // Okna zamkowe.
+                      color(canvas, 0xFFC28E4B);
+                      for (int i = 0; i < 4; i++) {
+                          float x = w * (.43f + i * .105f);
+                          canvas.drawRoundRect(new RectF(x, h * .61f, x + w * .018f, h * .72f), 3 * d, 3 * d, paint);
+                      }
+                      color(canvas, 0xFFBE8945);
+                      canvas.drawRoundRect(new RectF(w * .555f, h * .70f, w * .615f, baseY), 10 * d, 10 * d, paint);
+
+                      // Dolna mgla, cienka zlota linia i delikatne ziarno.
+                      paint.setShader(new LinearGradient(0, h * .62f, 0, h,
+                          new int[] { 0x000E1720, 0xAA080E15, 0xEE070B11 }, null, Shader.TileMode.CLAMP));
+                      canvas.drawRect(0, h * .62f, w, h, paint);
+                      paint.setShader(null);
+                      color(canvas, 0x55C89A57);
+                      canvas.drawRect(0, h - dp(2), w, h, paint);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(Math.max(1, d));
+                      paint.setColor(0x886E7E7E);
+                      canvas.drawRoundRect(card, 18 * d, 18 * d, paint);
+                      paint.setStyle(Paint.Style.FILL);
+                      canvas.restore();
+                  }
+              }
+
+              GradientDrawable panel(int color, int stroke) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(13));
+                  d.setStroke(Math.max(1, dp(1)), stroke);
+                  return d;
+              }
+
+              void styleLauncher(View view) {
+                  if (view instanceof CheckBox) {
+                      CheckBox c = (CheckBox) view;
+                      c.setTextColor(Color.rgb(194, 205, 205));
+                      c.setTextSize(12);
+                      c.setButtonTintList(android.content.res.ColorStateList.valueOf(0xFFD1A15B));
+                      c.setPadding(dp(3), dp(5), dp(3), dp(5));
+                  } else if (view instanceof Button) {
+                      Button b = (Button) view;
+                      b.setTextColor(Color.rgb(233, 226, 209));
+                      b.setAllCaps(false);
+                      b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                      b.setTextSize("primary".equals(b.getTag()) ? 17 : 12);
+                      b.setGravity(Gravity.CENTER);
+                      b.setMinHeight(dp("primary".equals(b.getTag()) ? 58 : 48));
+                      b.setPadding(dp(14), dp(10), dp(14), dp(10));
+                      GradientDrawable bg;
+                      if ("primary".equals(b.getTag())) {
+                          bg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                              new int[] { 0xFF93612E, 0xFFD2A45D, 0xFF9A6937 });
+                          bg.setCornerRadius(dp(15));
+                          bg.setStroke(dp(1), 0xFFE2BE80);
+                          b.setTextColor(Color.rgb(22, 24, 23));
+                          b.setElevation(dp(3));
+                      } else {
+                          bg = panel(Color.rgb(19, 29, 37), Color.rgb(73, 91, 101));
+                      }
+                      b.setBackground(new android.graphics.drawable.RippleDrawable(
+                          android.content.res.ColorStateList.valueOf(0x33FFFFFF), bg, null));
+                  } else if (view instanceof EditText) {
+                      EditText e = (EditText) view;
+                      e.setTextColor(Color.rgb(238, 232, 216));
+                      e.setHintTextColor(Color.rgb(127, 145, 153));
+                      e.setTextSize(14);
+                      e.setPadding(dp(12), dp(10), dp(12), dp(10));
+                      e.setMinHeight(dp(46));
+                      e.setBackground(panel(Color.rgb(13, 21, 28), Color.rgb(61, 80, 90)));
+                  } else if (view instanceof SeekBar) {
+                      SeekBar sb = (SeekBar) view;
+                      sb.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFFD1A15B));
+                      sb.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFE3BD7A));
+                  } else if (view instanceof Spinner) {
+                      view.setBackground(panel(Color.rgb(13, 21, 28), Color.rgb(61, 80, 90)));
+                  } else if (view instanceof TextView) {
+                      TextView tv = (TextView) view;
+                      if ("section-label".equals(tv.getTag())) {
+                          tv.setTextColor(Color.rgb(206, 164, 99));
+                      } else if (tv.getTextSize() <= 15 * getResources().getDisplayMetrics().scaledDensity) {
+                          tv.setTextColor(Color.rgb(190, 202, 205));
+                      }
+                  } else if (view instanceof ScrollView || view instanceof LinearLayout) {
+                      view.setBackgroundColor(Color.rgb(7, 11, 16));
+                  }
+
+                  ViewGroup.LayoutParams raw = view.getLayoutParams();
+                  if (raw instanceof LinearLayout.LayoutParams) {
+                      LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) raw;
+                      lp.topMargin = Math.max(lp.topMargin, dp(3));
+                      lp.bottomMargin = Math.max(lp.bottomMargin, dp(6));
+                      view.setLayoutParams(lp);
+                  }
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) styleLauncher(group.getChildAt(i));
+                  }
+              }
+
+              void label(String s) {
+                  TextView tv = new TextView(this);
+                  tv.setText("◆  " + s.toUpperCase(java.util.Locale.ROOT));
+                  tv.setTextColor(Color.rgb(206, 164, 99));
+                  tv.setTextSize(11);
+                  tv.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                  tv.setTag("section-label");
+                  tv.setLetterSpacing(0.075f);
+                  tv.setPadding(dp(2), dp(17), dp(2), dp(7));
+                  box.addView(tv);
+              }
+
+              Spinner spin(String[] items, String key) {
+                  Spinner s = new Spinner(this);
+                  ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                      android.R.layout.simple_spinner_item, items) {
+                      @Override public View getView(int position, View convert, ViewGroup parent) {
+                          TextView tv = (TextView) super.getView(position, convert, parent);
+                          tv.setTextColor(Color.rgb(238, 222, 190));
+                          tv.setPadding(12, 10, 12, 10);
+                          return tv;
+                      }
+                      @Override public View getDropDownView(int position, View convert, ViewGroup parent) {
+                          TextView tv = (TextView) super.getDropDownView(position, convert, parent);
+                          tv.setTextColor(Color.rgb(238, 222, 190));
+                          tv.setBackgroundColor(Color.rgb(27, 34, 37));
+                          tv.setPadding(16, 14, 16, 14);
+                          return tv;
+                      }
+                  };
+                  adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  s.setAdapter(adapter);
+                  s.setBackground(panel(Color.rgb(25, 31, 33), Color.rgb(82, 91, 87)));
+                  s.setSelection(Math.min(sp.getInt(key, 0), items.length - 1));
+                  box.addView(s);
+                  return s;
+              }
+
+              EditText edit(String hint, String key, boolean num) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint); e.setText(sp.getString(key, ""));
+                  if (num) e.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  box.addView(e);
+                  return e;
+              }
+
+              SeekBar slider(final String title, int max, int cur, final java.util.function.IntToDoubleFunction val) {
+                  final TextView tv = new TextView(this);
+                  tv.setPadding(0, 28, 0, 0);
+                  box.addView(tv);
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(max);
+                  sb.setProgress(Math.max(0, Math.min(max, cur)));
+                  tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(sb.getProgress())));
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int pr, boolean user) {
+                          tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(pr)));
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) { }
+                      @Override public void onStopTrackingTouch(SeekBar s) { }
+                  });
+                  box.addView(sb);
+                  return sb;
+              }
+
+              CheckBox check(String text, String key, boolean def) {
+                  CheckBox c = new CheckBox(this);
+                  c.setText(text); c.setChecked(sp.getBoolean(key, def));
+                  box.addView(c);
+                  return c;
+              }
+
+              void start() {
+                  sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", spRes.getSelectedItemPosition()).putString("resW", etW.getText().toString()).putString("resH", etH.getText().toString()).putBoolean("keepAr", cbKeepAr.isChecked()).putString("pname", etName.getText().toString())
+                      .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
+                      .putString("args", etArgs.getText().toString())
+                      .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
+                  tp.edit().putFloat("sens2", 0.25f + sbLook.getProgress() / 20f)
+                      .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
+                  boolean mp = spMode.getSelectedItemPosition() == 1;
+                  final int[] rs = resolve();
+                  File home = getFilesDir(), base = base();
+                  new File(base, "main").mkdirs();
+                  copyAssets("gamelibs/" + (mp ? "mp" : "sp"), new File(home, "main"));
+
+                  StringBuilder a = new StringBuilder();
+                  a.append("+set fs_basepath ").append(base).append(" +set fs_homepath ").append(home);
+                  int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
+                  a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
+                  a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 0 +set logfile 2");
+                  // Skalowanie obrazu: 0x0 = natywna rozdzielczosc ekranu, inaczej tryb wlasny + stala powierzchnia (GameActivity)
+                  if (rs[0] > 0) {
+                      a.append(" +set r_mode -1 +set r_customwidth ").append(rs[0]).append(" +set r_customheight ").append(rs[1])
+                          .append(" +set r_customaspect 1 +set r_fullscreen 1");
+                  } else {
+                      a.append(" +set r_mode -2 +set r_fullscreen 1");
+                  }
+                  // szybki zapis/wczytanie (przyciski QSAVE/QLOAD na ekranie wysylaja F5/F9)
+                  if (!mp) a.append(" +bind F5 \"savegame quicksave\" +bind F9 \"loadgame quicksave\"");
+                  // wymuszone bindy pod przyciski dotykowe (domyslne bindy z pak0 robily: prawy przycisk myszy = skok, E = wychylenie)
+                  a.append(" +bind MOUSE2 \"+zoom\" +bind e \"+activate\" +bind ENTER \"+activate\" +bind KP_ENTER \"+activate\" +bind INS \"+leanright\"");
+                  int g = spGfx.getSelectedItemPosition();
+                  if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
+                  else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
+                  else a.append(" +set r_picmip 0 +set r_subdivisions 4");
+                  String fov = etFov.getText().toString().trim();
+                  if (!fov.isEmpty()) a.append(" +set cg_fov ").append(fov);
+                  String nm = etName.getText().toString().replace("\"", "").replace(";", "").replace("\\", "").replace("\n", " ").trim();
+                  if (!nm.isEmpty()) a.append(" +set name \"").append(nm).append("\"");
+                  a.append(" ").append(etArgs.getText().toString());
+
+                  Intent i = new Intent(this, GameActivity.class);
+                  i.putExtra("mp", mp); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
+                  i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
+                  startActivity(i);
+              }
+
+              // ---------- rozdzielczosc ----------
+              int[] screenPx() {
+                  android.graphics.Point p = new android.graphics.Point();
+                  getWindowManager().getDefaultDisplay().getRealSize(p);
+                  return new int[] { Math.max(p.x, p.y), Math.min(p.x, p.y) };
+              }
+
+              String[] resItems() {
+                  int[] s = screenPx();
+                  String sc = t("Ekran", "Screen");
+                  return new String[] {
+                      sc + " (100%)  " + s[0] + "x" + s[1],
+                      sc + " / 2 (50%)  " + ev(s[0] / 2f) + "x" + ev(s[1] / 2f),
+                      sc + " / 3 (33%)  " + ev(s[0] / 3f) + "x" + ev(s[1] / 3f),
+                      t("640 × 480 — pełny ekran", "640 × 480 — full screen"),
+                      t("Własna", "Custom")
+                  };
+              }
+
+              int ev(float v) { return Math.max(64, ((int) v / 2) * 2); }
+
+              // {szerokosc, wysokosc}; {0,0} = natywna rozdzielczosc ekranu
+              int[] resolve() {
+                  int[] s = screenPx();
+                  switch (spRes.getSelectedItemPosition()) {
+                      case 1: return new int[] { ev(s[0] / 2f), ev(s[1] / 2f) };
+                      case 2: return new int[] { ev(s[0] / 3f), ev(s[1] / 3f) };
+                      case 3: return new int[] { 640, 480 };
+                      case 4: {
+                          int w = 800, h = 600;
+                          try { w = Integer.parseInt(etW.getText().toString().trim()); } catch (Exception e) { }
+                          try { h = Integer.parseInt(etH.getText().toString().trim()); } catch (Exception e) { }
+                          return new int[] { Math.max(160, Math.min(4096, w)), Math.max(120, Math.min(4096, h)) };
+                      }
+                      default: return new int[] { 0, 0 };
+                  }
+              }
+
+              // ---------- edytor cfg ----------
+              void cfgMenu() {
+                  final java.util.ArrayList<File> files = new java.util.ArrayList<>();
+                  File[] dirs = { new File(getFilesDir(), "main"), new File(base(), "main") };
+                  for (File dd : dirs) {
+                      File[] fl = dd.listFiles((x, n) -> n.toLowerCase().endsWith(".cfg"));
+                      if (fl == null) continue;
+                      java.util.Arrays.sort(fl);
+                      for (File f : fl) files.add(f);
+                  }
+                  final File auto = new File(new File(getFilesDir(), "main"), "autoexec.cfg");
+                  final java.util.ArrayList<String> names = new java.util.ArrayList<>();
+                  String root = getFilesDir().getAbsolutePath() + "/";
+                  boolean hasAuto = false;
+                  for (File f : files) {
+                      names.add(f.getAbsolutePath().replace(root, ""));
+                      if (f.getAbsolutePath().equals(auto.getAbsolutePath())) hasAuto = true;
+                  }
+                  final boolean addAuto = !hasAuto;
+                  if (addAuto) names.add("+ autoexec.cfg (" + t("nowy", "new") + ")");
+                  names.add("+ " + t("Nowy plik cfg…", "New cfg file…"));
+                  new AlertDialog.Builder(this).setTitle(t("Edytor cfg", "Config editor"))
+                      .setItems(names.toArray(new String[0]), (dl, which) -> {
+                          if (which < files.size()) cfgEdit(files.get(which));
+                          else if (addAuto && which == files.size()) cfgEdit(auto);
+                          else cfgNew();
+                      })
+                      .setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
+              void cfgNew() {
+                  final EditText e = new EditText(this);
+                  e.setHint("moje.cfg");
+                  new AlertDialog.Builder(this).setTitle(t("Nazwa pliku", "File name")).setView(e)
+                      .setPositiveButton("OK", (dl, w) -> {
+                          String n = e.getText().toString().trim().replaceAll("[^A-Za-z0-9_.-]", "");
+                          if (n.isEmpty()) return;
+                          if (!n.toLowerCase().endsWith(".cfg")) n += ".cfg";
+                          cfgEdit(new File(new File(getFilesDir(), "main"), n));
+                      })
+                      .setNegativeButton(t("Anuluj", "Cancel"), null).show();
+              }
+
+              void cfgEdit(final File f) {
+                  String txt = "";
+                  try {
+                      if (f.exists()) {
+                          java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                          try (InputStream in = new java.io.FileInputStream(f)) { copy(in, bo); }
+                          txt = bo.toString("UTF-8");
+                      } else if (f.getName().equals("autoexec.cfg")) {
+                          txt = t("// autoexec.cfg - wykonywany przy każdym starcie, po wolfconfig (tu ustawienia, które mają zostać)\n",
+                                  "// autoexec.cfg - runs on every start, after wolfconfig (put settings that must stick here)\n");
+                      }
+                  } catch (Exception ex) {
+                      Toast.makeText(this, "err: " + ex, Toast.LENGTH_LONG).show();
+                  }
+
+                  final Dialog dlg = new Dialog(this, android.R.style.Theme_DeviceDefault);
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(24, 24, 24, 24);
+
+                  TextView ttl = new TextView(this);
+                  ttl.setText(f.getAbsolutePath());
+                  ttl.setTextSize(11);
+                  col.addView(ttl);
+
+                  final EditText e = new EditText(this);
+                  e.setText(txt);
+                  e.setTypeface(android.graphics.Typeface.MONOSPACE);
+                  e.setTextSize(12);
+                  e.setGravity(Gravity.TOP | Gravity.START);
+                  e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  col.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  Button cancel = new Button(this);
+                  cancel.setText(t("Anuluj", "Cancel"));
+                  cancel.setOnClickListener(v -> dlg.dismiss());
+                  Button save = new Button(this);
+                  save.setText(t("Zapisz", "Save"));
+                  save.setOnClickListener(v -> {
+                      try {
+                          File par = f.getParentFile();
+                          if (par != null) par.mkdirs();
+                          try (OutputStream os = new FileOutputStream(f)) {
+                              os.write(e.getText().toString().getBytes("UTF-8"));
+                          }
+                          Toast.makeText(this, t("Zapisano: ", "Saved: ") + f.getName(), Toast.LENGTH_SHORT).show();
+                          dlg.dismiss();
+                      } catch (Exception ex) {
+                          Toast.makeText(this, "err: " + ex, Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  row.addView(cancel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(save, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  col.addView(row);
+
+                  dlg.setContentView(col);
+                  dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  dlg.show();
+                  dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+              }
+
+              void copyAssets(String dir, File out) {
+                  out.mkdirs();
+                  try {
+                      String[] names = getAssets().list(dir);
+                      if (names == null) return;
+                      for (String n : names) {
+                          try (InputStream in = getAssets().open(dir + "/" + n);
+                               OutputStream os = new FileOutputStream(new File(out, n))) {
+                              copy(in, os);
+                          }
+                      }
+                  } catch (Exception e) {
+                      Toast.makeText(this, "assets: " + e, Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              String readLog() {
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      File f = new File(getFilesDir(), "main/qconsole.log");
+                      if (!f.exists()) f = new File(getFilesDir(), "qconsole.log");
+                      sb.append("=== qconsole.log ===\n");
+                      if (f.exists()) {
+                          java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
+                          try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                              String l;
+                              while ((l = r.readLine()) != null) { q.add(l); if (q.size() > 150) q.removeFirst(); }
+                          }
+                          for (String l : q) sb.append(l).append('\n');
+                      } else sb.append(t("(brak pliku)", "(no file)")).append('\n');
+                  } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
+                  try {
+                      File cf = new File(getFilesDir(), "main/crashlog.txt");
+                      if (cf.exists()) {
+                          sb.append("\n=== crashlog.txt ===\n");
+                          try (BufferedReader r = new BufferedReader(new FileReader(cf))) {
+                              String l;
+                              while ((l = r.readLine()) != null) sb.append(l).append('\n');
+                          }
+                      }
+                  } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
+                  try {
+                      sb.append("\n=== logcat ===\n");
+                      Process pr = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "3000", "RTCW:V", "SDL:V", "SDL/APP:V", "LIBGL:V", "libc:V", "DEBUG:V", "AndroidRuntime:V", "*:S" });
+                      try (BufferedReader r = new BufferedReader(new InputStreamReader(pr.getInputStream()))) {
+                          String l;
+                          while ((l = r.readLine()) != null) sb.append(l).append('\n');
+                      }
+                  } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
+                  return sb.toString();
+              }
+
+              void showLog() {
+                  status.setText(t("Czytam log…", "Reading log…"));
+                  new Thread(() -> {
+                      final String log = readLog();
+                      runOnUiThread(() -> {
+                          status.setText("");
+                          ScrollView sv = new ScrollView(this);
+                          TextView tv = new TextView(this);
+                          tv.setText(log); tv.setTextSize(9); tv.setTextIsSelectable(true); tv.setPadding(20, 20, 20, 20);
+                          sv.addView(tv);
+                          new AlertDialog.Builder(this).setTitle("Log").setView(sv)
+                              .setPositiveButton(t("Kopiuj", "Copy"), (d, w) -> {
+                                  ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                  cm.setPrimaryClip(ClipData.newPlainText("rtcw-log", log));
+                                  Toast.makeText(this, t("Skopiowano do schowka", "Copied to clipboard"), Toast.LENGTH_SHORT).show();
+                              })
+                              .setNegativeButton(t("Zamknij", "Close"), null).show();
+                      });
+                  }).start();
+              }
+
+              void show(final String m) { runOnUiThread(() -> status.setText(m)); }
+
+              void copyShow(InputStream in, OutputStream os, String name) throws Exception {
+                  byte[] b = new byte[1 << 16];
+                  int r;
+                  long tot = 0, last = 0;
+                  show(t("Kopiuję: ", "Copying: ") + name + " (#" + (copiedCount + 1) + ")");
+                  while ((r = in.read(b)) > 0) {
+                      os.write(b, 0, r);
+                      tot += r;
+                      if (tot - last >= (4 << 20)) {
+                          last = tot;
+                          show(t("Kopiuję: ", "Copying: ") + name + " – " + (tot >> 20) + " MB (#" + (copiedCount + 1) + ")");
+                      }
+                  }
+                  copiedCount++;
+                  show(t("Skopiowano: ", "Copied: ") + name + " (" + (tot >> 20) + " MB)");
+              }
+
+              static void copy(InputStream in, OutputStream os) throws Exception {
+                  byte[] b = new byte[1 << 16];
+                  int r;
+                  while ((r = in.read(b)) > 0) os.write(b, 0, r);
+              }
+
+              // ---------- import pk3 (SAF) ----------
+              @Override protected void onActivityResult(int rq, int rs, Intent d) {
+                  super.onActivityResult(rq, rs, d);
+                  if (rq == 1 && rs == RESULT_OK && d != null && d.getData() != null) {
+                      final Uri tree = d.getData();
+                      Toast.makeText(this, t("Kopiuję pliki pk3…", "Copying pk3 files…"), Toast.LENGTH_LONG).show();
+                      copiedCount = 0;
+                      status.setText(t("Szukam plików pk3…", "Looking for pk3 files…"));
+                      new Thread(() -> {
+                          int n = 0;
+                          try { n = walk(tree, DocumentsContract.getTreeDocumentId(tree), new File(base(), "main"), 0); }
+                          catch (Exception e) { show(t("Błąd: ", "Error: ") + e); }
+                          final int cnt = n;
+                          show(t("Gotowe. Skopiowano plików pk3: ", "Done. pk3 files copied: ") + cnt);
+                          runOnUiThread(() -> Toast.makeText(this, t("Skopiowano plików pk3: ", "pk3 files copied: ") + cnt, Toast.LENGTH_LONG).show());
+                      }).start();
+                  }
+              }
+
+              int walk(Uri tree, String docId, File out, int depth) throws Exception {
+                  int n = 0;
+                  out.mkdirs();
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+                  try (Cursor c = getContentResolver().query(children, new String[] {
+                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                          DocumentsContract.Document.COLUMN_MIME_TYPE }, null, null, null)) {
+                      while (c != null && c.moveToNext()) {
+                          String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                              if (depth < 3) n += walk(tree, id, out, depth + 1);
+                          } else if (name != null && name.toLowerCase().endsWith(".pk3")) {
+                              try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id));
+                                   OutputStream os = new FileOutputStream(new File(out, name))) {
+                                  copyShow(in, os, name);
+                                  n++;
+                              }
+                          }
+                      }
+                  }
+                  return n;
+              }
+          }
+          EOF
+          find "$P" -type f | head -50
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        working-directory: androidproj
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtcw-android-apk
+          path: androidproj/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtcw-build-logs
+          path: |
+            make-SP.log
+            make-MP.log
+            link-SP.log
+            link-MP.log
+            syms-SP.txt
+            syms-MP.txt
+          if-no-files-found: ignore
