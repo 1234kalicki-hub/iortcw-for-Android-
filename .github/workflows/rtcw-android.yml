@@ -72,8 +72,8 @@ jobs:
           SDLLIBS="$SDL/out/libs/arm64-v8a"
           OUT="$GITHUB_WORKSPACE/native"
           GLDIR="$OUT"
-          CCX="$TC/aarch64-linux-android24-clang -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
-          CXXX="$TC/aarch64-linux-android24-clang++ -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
+          CCX="$TC/aarch64-linux-android24-clang -fPIC -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
+          CXXX="$TC/aarch64-linux-android24-clang++ -fPIC -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
 
           # aarch64 w q_platform.h (jesli brak)
           for f in $(find SP MP -name q_platform.h); do
