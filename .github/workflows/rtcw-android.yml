@@ -57,7 +57,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF
           cmake --build build -j"$(nproc)"
-          GL=$(find . -name 'libGL.so' | head -1)
+          GL=$(find . -name 'libGL.so*' -type f | head -1)
           echo "libGL: $GL"
           test -n "$GL"
           mkdir -p "$GITHUB_WORKSPACE/native"
