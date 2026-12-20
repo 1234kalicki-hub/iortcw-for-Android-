@@ -264,7 +264,7 @@ jobs:
           set -e
           P="$GITHUB_WORKSPACE/androidproj"
           J="$P/app/src/main/java/com/rtcw/android"
-          mkdir -p "$J" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/jniLibs/arm64-v8a" "$P/app/src/main/assets/gamelibs"
+          mkdir -p "$J" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/jniLibs/arm64-v8a" "$P/app/src/main/assets/gamelibs" "$P/app/src/main/res/drawable" "$P/app/src/main/res/values" "$P/app/src/main/res/mipmap-anydpi" "$P/app/src/main/res/mipmap-anydpi-v26"
 
           cp "$GITHUB_WORKSPACE"/SDL/android-project/app/src/main/java/org/libsdl/app/*.java "$P/app/src/main/java/org/libsdl/app/"
           JL="$P/app/src/main/jniLibs/arm64-v8a"
@@ -307,6 +307,39 @@ jobs:
               lint { abortOnError false }
           }
           EOF
+          cat > "$P/app/src/main/res/values/colors.xml" <<'EOF'
+          <resources>
+              <color name="rtcw_bg">#101315</color>
+              <color name="rtcw_panel">#1B2225</color>
+              <color name="rtcw_amber">#D69A3A</color>
+          </resources>
+          EOF
+          cat > "$P/app/src/main/res/mipmap-anydpi/ic_launcher.xml" <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#101315" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+          </vector>
+          EOF
+          cat > "$P/app/src/main/res/drawable/ic_launcher_foreground.xml" <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
+              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+          </vector>
+          EOF
+          cat > "$P/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/rtcw_bg"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+
           cat > "$P/app/src/main/AndroidManifest.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -315,6 +348,8 @@ jobs:
               <uses-permission android:name="android.permission.VIBRATE" />
               <application
                   android:label="RTCW"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:allowBackup="false"
                   android:extractNativeLibs="true"
                   android:requestLegacyExternalStorage="true">
@@ -842,7 +877,7 @@ jobs:
               public static final int K_GYRO_HOLD = -11;  // przycisk: zyroskop dziala tylko gdy przytrzymany
               private static final float GYRO_COUNTS_PER_DEG = 9.1f;  // ~1:1 przy domyslnym sensitivity 5 i m_yaw 0.022
 
-              private static final int LAYOUT_VER = 3;
+              private static final int LAYOUT_VER = 4;
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -1308,7 +1343,7 @@ jobs:
                       gameBtns.add(mk(t("CELUJ", "AIM"), K_MOUSE2, w - 115 * d, h - 245 * d, 34));
                       gameBtns.add(mk(t("SKOK", "JUMP"), KeyEvent.KEYCODE_SPACE, w - 210 * d, h - 95 * d, 40));
                       gameBtns.add(mk(t("KUC", "DUCK"), KeyEvent.KEYCODE_C, w - 210 * d, h - 190 * d, 36));
-                      gameBtns.add(mk(t("UŻYJ", "USE"), KeyEvent.KEYCODE_E, w - 305 * d, h - 160 * d, 32));
+                      gameBtns.add(mk(t("UŻYJ", "USE"), KeyEvent.KEYCODE_ENTER, w - 305 * d, h - 160 * d, 32));
                       gameBtns.add(mk(t("PRZEŁ.", "RELOAD"), KeyEvent.KEYCODE_R, w - 310 * d, h - 70 * d, 30));
                       gameBtns.add(mk(t("BIEG", "RUN"), KeyEvent.KEYCODE_SHIFT_LEFT, 235 * d, h - 55 * d, 30));
                       gameBtns.add(mk(t("BROŃ+", "WEAP+"), KeyEvent.KEYCODE_RIGHT_BRACKET, 140 * d, h - 280 * d, 32));
@@ -1421,6 +1456,14 @@ jobs:
                           if (b.key == K_GYRO) hasGyroBtn = true;
                       }
                       if (!hasGyroBtn) addGyroButton(list);
+                      // przycisk UZYJ: domyslnie ENTER (zapisane uklady: tylko nietkniete UZYJ/USE z klawiszem E)
+                      if (ver < 4) {
+                          for (Btn b : list) {
+                              if (b.key == KeyEvent.KEYCODE_E && (b.label.equals("UŻYJ") || b.label.equals("USE"))) {
+                                  b.key = KeyEvent.KEYCODE_ENTER;
+                              }
+                          }
+                      }
                       saveLayout(true);
                   }
               }
@@ -2057,6 +2100,9 @@ jobs:
           import android.text.InputFilter;
           import android.app.Dialog;
           import android.view.Gravity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.view.View;
           import android.view.ViewGroup;
           import android.view.WindowManager;
@@ -2067,6 +2113,7 @@ jobs:
           import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
+          import android.widget.SeekBar;
           import android.widget.Spinner;
           import android.widget.TextView;
           import android.widget.Toast;
@@ -2087,6 +2134,8 @@ jobs:
               Spinner spMode, spRes, spGfx;
               EditText etFov, etArgs, etName, etW, etH;
               CheckBox cbTouch, cbNative, cbKeepAr;
+              SeekBar sbLook, sbGyro;
+              SharedPreferences tp;   // ustawienia sterowania dotykowego (te same co w OPCJACH w grze)
               LinearLayout box, customRow;
               TextView status;
               volatile int copiedCount = 0;
@@ -2104,7 +2153,19 @@ jobs:
                   sv.addView(box); setContentView(sv);
 
                   TextView title = new TextView(this);
-                  title.setText("RTCW for Android"); title.setTextSize(24); box.addView(title);
+                  title.setText("RETURN TO CASTLE WOLFENSTEIN");
+                  title.setTextSize(21);
+                  title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                  title.setTextColor(Color.rgb(226, 173, 88));
+                  title.setPadding(0, 8, 0, 2);
+                  box.addView(title);
+
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("ANDROID FIELD TERMINAL  //  SINGLEPLAYER • MULTIPLAYER");
+                  subtitle.setTextSize(10);
+                  subtitle.setTextColor(Color.rgb(157, 164, 158));
+                  subtitle.setPadding(0, 0, 0, 22);
+                  box.addView(subtitle);
 
                   Button bl = new Button(this);
                   bl.setText(pl ? "Language: PL  →  EN" : "Język: EN  →  PL");
@@ -2161,6 +2222,11 @@ jobs:
                   spGfx = spin(new String[] { t("Niska", "Low"), t("Średnia", "Medium"), t("Wysoka", "High") }, "gfx");
                   label("FOV");
                   etFov = edit("90", "fov", true);
+                  tp = getSharedPreferences("touch", 0);
+                  sbLook = slider(t("Czułość rozglądania (dotyk)", "Look sensitivity (touch)"), 40,
+                      Math.round((tp.getFloat("sens2", 1.0f) - 0.25f) * 20), p -> 0.25f + p / 20f);
+                  sbGyro = slider(t("Czułość żyroskopu", "Gyro sensitivity"), 49,
+                      Math.round((tp.getFloat("gyro_sens", 1.0f) - 0.1f) * 10), p -> 0.1f + p / 10f);
                   cbTouch = check(t("Sterowanie dotykowe", "Touch controls"), "touch", true);
                   cbNative = check(t("MP: natywne moduły gry (szybciej, nie na serwerach pure)", "MP: native game modules (faster, not for pure servers)"), "native", false);
                   label(t("Dodatkowe argumenty (np. +map mp_base)", "Extra arguments (e.g. +map mp_base)"));
@@ -2186,13 +2252,72 @@ jobs:
                                  "The image is rendered at the chosen resolution and scaled to the full screen (lower = more FPS). Edits to wolfconfig*.cfg are overwritten when you quit the game – put permanent settings into autoexec.cfg. In game: top bar – PLAY/MENU, KEYBOARD, OPTIONS, LAYOUT."));
                   hint.setPadding(0, 30, 0, 0);
                   box.addView(hint);
+
+                  // Warstwa wizualna launchera: nie zmienia logiki ani listenerow kontrolek.
+                  getWindow().setStatusBarColor(Color.rgb(10, 13, 14));
+                  getWindow().setNavigationBarColor(Color.rgb(10, 13, 14));
+                  styleLauncher(box);
+              }
+
+              GradientDrawable panel(int color, int stroke) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(12 * getResources().getDisplayMetrics().density);
+                  d.setStroke(Math.max(1, (int)(getResources().getDisplayMetrics().density)), stroke);
+                  return d;
+              }
+
+              void styleLauncher(View view) {
+                  if (view instanceof ScrollView || view instanceof LinearLayout) {
+                      view.setBackgroundColor(Color.rgb(12, 15, 16));
+                  } else if (view instanceof Button) {
+                      Button b = (Button) view;
+                      b.setTextColor(Color.rgb(238, 222, 190));
+                      b.setAllCaps(false);
+                      b.setTextSize(14);
+                      b.setPadding(14, 11, 14, 11);
+                      b.setBackground(panel(Color.rgb(34, 42, 44), Color.rgb(115, 82, 42)));
+                  } else if (view instanceof EditText) {
+                      EditText e = (EditText) view;
+                      e.setTextColor(Color.rgb(238, 232, 216));
+                      e.setHintTextColor(Color.rgb(133, 139, 132));
+                      e.setPadding(12, 10, 12, 10);
+                      e.setBackground(panel(Color.rgb(25, 31, 33), Color.rgb(82, 91, 87)));
+                  } else if (view instanceof TextView) {
+                      TextView tv = (TextView) view;
+                      if (tv.getTextSize() <= 15 * getResources().getDisplayMetrics().scaledDensity) {
+                          tv.setTextColor(Color.rgb(197, 201, 188));
+                      }
+                  }
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) styleLauncher(group.getChildAt(i));
+                  }
               }
 
               void label(String s) { TextView tv = new TextView(this); tv.setText(s); tv.setPadding(0, 28, 0, 4); box.addView(tv); }
 
               Spinner spin(String[] items, String key) {
                   Spinner s = new Spinner(this);
-                  s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, items));
+                  ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                      android.R.layout.simple_spinner_item, items) {
+                      @Override public View getView(int position, View convert, ViewGroup parent) {
+                          TextView tv = (TextView) super.getView(position, convert, parent);
+                          tv.setTextColor(Color.rgb(238, 222, 190));
+                          tv.setPadding(12, 10, 12, 10);
+                          return tv;
+                      }
+                      @Override public View getDropDownView(int position, View convert, ViewGroup parent) {
+                          TextView tv = (TextView) super.getDropDownView(position, convert, parent);
+                          tv.setTextColor(Color.rgb(238, 222, 190));
+                          tv.setBackgroundColor(Color.rgb(27, 34, 37));
+                          tv.setPadding(16, 14, 16, 14);
+                          return tv;
+                      }
+                  };
+                  adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  s.setAdapter(adapter);
+                  s.setBackground(panel(Color.rgb(25, 31, 33), Color.rgb(82, 91, 87)));
                   s.setSelection(Math.min(sp.getInt(key, 0), items.length - 1));
                   box.addView(s);
                   return s;
@@ -2204,6 +2329,25 @@ jobs:
                   if (num) e.setInputType(InputType.TYPE_CLASS_NUMBER);
                   box.addView(e);
                   return e;
+              }
+
+              SeekBar slider(final String title, int max, int cur, final java.util.function.IntToDoubleFunction val) {
+                  final TextView tv = new TextView(this);
+                  tv.setPadding(0, 28, 0, 0);
+                  box.addView(tv);
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(max);
+                  sb.setProgress(Math.max(0, Math.min(max, cur)));
+                  tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(sb.getProgress())));
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int pr, boolean user) {
+                          tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(pr)));
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) { }
+                      @Override public void onStopTrackingTouch(SeekBar s) { }
+                  });
+                  box.addView(sb);
+                  return sb;
               }
 
               CheckBox check(String text, String key, boolean def) {
@@ -2218,6 +2362,8 @@ jobs:
                       .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
                       .putString("args", etArgs.getText().toString())
                       .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
+                  tp.edit().putFloat("sens2", 0.25f + sbLook.getProgress() / 20f)
+                      .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
                   boolean mp = spMode.getSelectedItemPosition() == 1;
                   final int[] rs = resolve();
                   File home = getFilesDir(), base = base();
@@ -2239,7 +2385,7 @@ jobs:
                   // szybki zapis/wczytanie (przyciski QSAVE/QLOAD na ekranie wysylaja F5/F9)
                   if (!mp) a.append(" +bind F5 \"savegame quicksave\" +bind F9 \"loadgame quicksave\"");
                   // wymuszone bindy pod przyciski dotykowe (domyslne bindy z pak0 robily: prawy przycisk myszy = skok, E = wychylenie)
-                  a.append(" +bind MOUSE2 \"+zoom\" +bind e \"+activate\" +bind INS \"+leanright\"");
+                  a.append(" +bind MOUSE2 \"+zoom\" +bind e \"+activate\" +bind ENTER \"+activate\" +bind KP_ENTER \"+activate\" +bind INS \"+leanright\"");
                   int g = spGfx.getSelectedItemPosition();
                   if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
                   else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
