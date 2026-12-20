@@ -123,9 +123,18 @@ jobs:
             test -n "$OBJS"
             echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
             find "$B" -maxdepth 1 -type d
+            set +e
             "$TC/aarch64-linux-android24-clang" -shared -o "$OUT/lib$LIBNAME.so" $OBJS \
-              -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid
-            nm -D "$OUT/lib$LIBNAME.so" | grep -q ' T SDL_main' || { echo "::error::Brak SDL_main w lib$LIBNAME.so"; exit 1; }
+              -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
+              -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
+            LINKRC=${PIPESTATUS[0]}
+            set -e
+            if [ "$LINKRC" != "0" ]; then echo "::error::Link lib$LIBNAME.so nie powiodl sie (link-$D.log)"; tail -40 "$GITHUB_WORKSPACE/link-$D.log"; exit 1; fi
+            nm -D "$OUT/lib$LIBNAME.so" > "$GITHUB_WORKSPACE/syms-$D.txt"
+            if ! grep -q ' T SDL_main' "$GITHUB_WORKSPACE/syms-$D.txt"; then
+              echo "::error::Brak SDL_main w lib$LIBNAME.so (sys_main.c nie dolaczyl SDL.h?)"; grep -n ' T main' "$GITHUB_WORKSPACE/syms-$D.txt" || true; exit 1
+            fi
+            echo "U (niezdefiniowane, nie z libc/SDL/GL):"; grep ' U ' "$GITHUB_WORKSPACE/syms-$D.txt" | grep -v -E 'SDL_|gl[A-Z]|__android|@' | head -30 || true
             # moduly gry (.so) -> assets
             mkdir -p "$GITHUB_WORKSPACE/gamelibs/$L"
             cp "$B"/main/*.so "$GITHUB_WORKSPACE/gamelibs/$L/"
@@ -891,4 +900,8 @@ jobs:
           path: |
             make-SP.log
             make-MP.log
+            link-SP.log
+            link-MP.log
+            syms-SP.txt
+            syms-MP.txt
           if-no-files-found: ignore
