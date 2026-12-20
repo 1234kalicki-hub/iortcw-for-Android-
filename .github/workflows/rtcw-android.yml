@@ -1774,6 +1774,8 @@ jobs:
                   }
                   // szybki zapis/wczytanie (przyciski QSAVE/QLOAD na ekranie wysylaja F5/F9)
                   if (!mp) a.append(" +bind F5 \"savegame quicksave\" +bind F9 \"loadgame quicksave\"");
+                  // wymuszone bindy pod przyciski dotykowe (domyslne bindy z pak0 robily: prawy przycisk myszy = skok, E = wychylenie)
+                  a.append(" +bind MOUSE2 \"+zoom\" +bind e \"+activate\" +bind INS \"+leanright\"");
                   int g = spGfx.getSelectedItemPosition();
                   if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
                   else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
