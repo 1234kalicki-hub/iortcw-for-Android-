@@ -49,13 +49,28 @@ jobs:
 
       - name: Build gl4es (OpenGL 1.x -> GLES2)
         run: |
-          git clone --depth 1 https://github.com/ptitSeb/gl4es.git "$GITHUB_WORKSPACE/gl4es"
-          cd "$GITHUB_WORKSPACE/gl4es"
+          mkdir -p "$GITHUB_WORKSPACE/gl4es" && cd "$GITHUB_WORKSPACE/gl4es"
+          git init -q && git remote add origin https://github.com/ptitSeb/gl4es.git
+          git fetch -q --depth 1 origin a025615bc79ac43ec911dced8fe5b8eb45a0b72d
+          git checkout -q FETCH_HEAD
+          # gl4es: ponowna inicjalizacja (vid_restart) + ujemny viewport
+          sed -i '0,/    fpe_FreePSA();/s//    fpe_FreePSA();\n    inited = 0;/' src/gl/init.c
+          grep -q 'inited = 0;' src/gl/init.c
+          sed -i 's/if (x >= 0 \&\& y >= 0 \&\& width >= 0 \&\& height >= 0) {/if (width >= 0 \&\& height >= 0) {/' src/gl/raster.c
+          python3 - <<'PY'
+          p='src/gl/glstate.c'
+          s=open(p).read()
+          a='\t#ifdef GL4ES_COMPILE_FOR_USE_IN_SHARED_LIB\n\t\tglstate=NULL;\n\t\tmemset(&default_glstate,0,sizeof(glstate_t));\n\t#endif\n'
+          assert s.count(a)==1
+          s=s.replace(a,'\tglstate=NULL;\n\tmemset(&default_glstate,0,sizeof(glstate_t));\n')
+          open(p,'w').write(s)
+          PY
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF
+            -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF \
+            -DNOEGL=ON -DNO_INIT_CONSTRUCTOR=ON
           cmake --build build -j"$(nproc)"
           GL=$(find . -name 'libGL.so*' -type f | head -1)
           echo "libGL: $GL"
@@ -63,7 +78,9 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/native"
           cp "$GL" "$GITHUB_WORKSPACE/native/libGL.so"
           patchelf --set-soname libGL.so "$GITHUB_WORKSPACE/native/libGL.so"
-          nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -q ' T glDrawArrays$' || { echo "::error::libGL.so nie eksportuje funkcji GL"; exit 1; }
+          for SYM in initialize_gl4es close_gl4es gl4es_GetProcAddress set_getprocaddress; do
+            nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -q " T $SYM\$" || { echo "::error::libGL.so nie eksportuje $SYM"; exit 1; }
+          done
 
       - name: Build iortcw engines (SP + MP)
         run: |
@@ -73,7 +90,7 @@ jobs:
           SDLLIBS="$SDL/out/libs/arm64-v8a"
           OUT="$GITHUB_WORKSPACE/native"
           GLDIR="$OUT"
-          CCX="$TC/aarch64-linux-android24-clang -fPIC -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
+          CCX="$TC/aarch64-linux-android24-clang -fPIC -DUSE_GL4ES -I$GITHUB_WORKSPACE/gl4es/include -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
           CXXX="$TC/aarch64-linux-android24-clang++ -fPIC -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
 
           # aarch64 w q_platform.h (jesli brak)
@@ -83,23 +100,60 @@ jobs:
             fi
           done
 
-          # gl4es inicjalizuje sie sam przy ladowaniu libGL.so (konstruktor); wrapper zostaje na przyszlosc
-          cat > "$GITHUB_WORKSPACE/rtcw_gl4es.h" <<'EOF'
-          #ifndef RTCW_GL4ES_H
-          #define RTCW_GL4ES_H
-          #include <SDL.h>
-          static SDL_GLContext RTCW_CreateContext(SDL_Window *w)
-          {
-              SDL_GLContext c = SDL_GL_CreateContext(w);
-              return c;
-          }
-          #endif
+          # patch silnika: funkcje GL z gl4es (gl4es_GetProcAddress), init gl4es po utworzeniu kontekstu
+          cat > "$GITHUB_WORKSPACE/engine_patch.py" <<'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+
+          # wszystkie funkcje GL biora sie z gl4es, nie z SDL/GLES
+          s = s.replace('SDL_GL_GetProcAddress', 'Q_GetProcAddress')
+          rep('#include "sdl_icon.h"\n',
+              '#include "sdl_icon.h"\n'
+              '\n#ifdef USE_GL4ES\n'
+              '#include "gl4esinit.h"\n'
+              '#define Q_GetProcAddress gl4es_GetProcAddress\n'
+              'static void GLimp_GL4ES_GetMainFBSize( int *w, int *h ) {\n'
+              '\tSDL_Window *win = SDL_GL_GetCurrentWindow();\n'
+              '\t*w = *h = 0;\n'
+              '\tif ( win ) SDL_GL_GetDrawableSize( win, w, h );\n'
+              '}\n'
+              '#else\n'
+              '#define Q_GetProcAddress SDL_GL_GetProcAddress\n'
+              '#endif\n')
+          # kontekst GLES 2.0 dla gl4es
+          rep('\t\tSDL_SetWindowIcon( SDL_window, icon );\n',
+              '\t\tSDL_SetWindowIcon( SDL_window, icon );\n'
+              '#ifdef USE_GL4ES\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MAJOR_VERSION, 2 );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MINOR_VERSION, 0 );\n'
+              '#endif\n')
+          # inicjalizacja gl4es zaraz po utworzeniu kontekstu
+          rep('\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n',
+              '#ifdef USE_GL4ES\n'
+              '\t\t\tset_getprocaddress( SDL_GL_GetProcAddress );\n'
+              '\t\t\tset_getmainfbsize( GLimp_GL4ES_GetMainFBSize );\n'
+              '\t\t\tinitialize_gl4es();\n'
+              '#endif\n'
+              '\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n')
+          # zamkniecie gl4es przed usunieciem kontekstu (vid_restart)
+          rep('\t\tGLimp_ClearProcAddresses();\n\t\tSDL_GL_DeleteContext( SDL_glContext );\n\t\tSDL_glContext = NULL;\n\t}\n\n\tif( SDL_window != NULL )',
+              '\t\tGLimp_ClearProcAddresses();\n#ifdef USE_GL4ES\n\t\tclose_gl4es();\n#endif\n\t\tSDL_GL_DeleteContext( SDL_glContext );\n\t\tSDL_glContext = NULL;\n\t}\n\n\tif( SDL_window != NULL )')
+          # nie spadaj do 640x480 po vid_restart na Androidzie
+          rep('\t\tdisplay = SDL_GetWindowDisplayIndex( SDL_window );\n\t\tif( display < 0 )\n\t\t{\n\t\t\tri.Printf( PRINT_DEVELOPER, "SDL_GetWindowDisplayIndex() failed: %s\\n", SDL_GetError() );\n\t\t}\n',
+              '\t\tint windowDisplay = SDL_GetWindowDisplayIndex( SDL_window );\n\t\tif( windowDisplay < 0 )\n\t\t{\n\t\t\tri.Printf( PRINT_DEVELOPER, "SDL_GetWindowDisplayIndex() failed: %s\\n", SDL_GetError() );\n\t\t}\n\t\telse\n\t\t\tdisplay = windowDisplay;\n')
+          open(p, 'w').write(s)
           EOF
-          for f in $(find SP MP -name sdl_glimp.c); do
-            cp "$GITHUB_WORKSPACE/rtcw_gl4es.h" "$(dirname "$f")/rtcw_gl4es.h"
-            sed -i 's/SDL_GL_CreateContext *(/RTCW_CreateContext(/' "$f"
-            sed -i '0,/^#include/s//#include "rtcw_gl4es.h"\n#include/' "$f"
+          for D in SP MP; do
+            python3 "$GITHUB_WORKSPACE/engine_patch.py" "$D/code/sdl/sdl_glimp.c" || { echo "::error::patch sdl_glimp.c ($D) nie pasuje do zrodel"; exit 1; }
           done
+          # Android: domyslne handlery sygnalow (crash trafia do logcat)
+          sed -i '/signal( SIG\(ILL\|FPE\|SEGV\), Sys_SigHandler );/d' SP/code/sys/sys_main.c MP/code/sys/sys_main.c
 
           # stdout/stderr silnika -> logcat (tag RTCW)
           cat > "$GITHUB_WORKSPACE/logshim.c" <<'EOF'
