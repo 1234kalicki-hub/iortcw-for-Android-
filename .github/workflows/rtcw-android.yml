@@ -118,8 +118,11 @@ jobs:
               echo "::error::Blad kompilacji w $D (patrz make-$D.log)"; exit 1
             fi
             B=$(ls -d build/release-linux-* | head -1)
-            OBJS=$(find "$B" -name '*.o' -not -path "$B/ded/*" -not -path "$B/main/*")
+            # Makefile buduje tez wariant rend2 (drugi renderer) - bierzemy tylko klasyczny
+            OBJS=$(find "$B" -name '*.o' -not -path "$B/ded/*" -not -path "$B/main/*" -not -path "$B/rend2/*" -not -path "$B/client_rend2/*")
             test -n "$OBJS"
+            echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
+            find "$B" -maxdepth 1 -type d
             "$TC/aarch64-linux-android24-clang" -shared -o "$OUT/lib$LIBNAME.so" $OBJS \
               -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid
             nm -D "$OUT/lib$LIBNAME.so" | grep -q ' T SDL_main' || { echo "::error::Brak SDL_main w lib$LIBNAME.so"; exit 1; }
