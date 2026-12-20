@@ -2,7 +2,7 @@ name: rtcw-android
 
 # Buduje iortcw (SP + MP) jako APK na Androida (arm64-v8a):
 #  - silnik z Makefile repo (cross-compile NDK), SDL2 2.30.x, OpenGL przez gl4es
-#  - launcher (PL/EN, SP/MP, rozdzielczosc, jakosc, FOV, import pk3, argumenty)
+#  - launcher (PL/EN, SP/MP, natywna rozdzielczosc ekranu, jakosc grafiki, FOV, import pk3, argumenty)
 #  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
 #    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
 #  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
@@ -1516,11 +1516,14 @@ jobs:
           import java.io.OutputStream;
 
           public class LauncherActivity extends Activity {
-              static final String[] RES = { "Native", "1920x1080", "1600x900", "1280x720", "960x540", "854x480" };
+              // Android/SDL zawsze pracuje w natywnej rozdzielczosci powierzchni ekranu.
+              // Nie ustawiamy r_customwidth/r_customheight, bo zmieniaja tryb okna SDL i
+              // moga powodowac przyciecie lub przesuniecie obrazu oraz nakladki dotykowej.
+              static final String[] RES = { "Natywna (ekran telefonu)" };
               SharedPreferences sp;
               boolean pl;
               Spinner spMode, spRes, spGfx;
-              EditText etFov, etCustom, etArgs;
+              EditText etFov, etArgs;
               CheckBox cbTouch, cbNative;
               LinearLayout box;
               TextView status;
@@ -1562,7 +1565,6 @@ jobs:
                   spMode = spin(new String[] { t("Jeden gracz (SP)", "Singleplayer (SP)"), "Multiplayer (MP)" }, "mode");
                   label(t("Rozdzielczość", "Resolution"));
                   spRes = spin(RES, "res");
-                  etCustom = edit(t("Własna, np. 1000x500 (puste = z listy)", "Custom, e.g. 1000x500 (empty = list)"), "custom", false);
                   label(t("Jakość grafiki", "Graphics quality"));
                   spGfx = spin(new String[] { t("Niska", "Low"), t("Średnia", "Medium"), t("Wysoka", "High") }, "gfx");
                   label("FOV");
@@ -1583,8 +1585,8 @@ jobs:
                   box.addView(lg);
 
                   TextView hint = new TextView(this);
-                  hint.setText(t("W grze: pasek u góry – GRA/MENU (sterowanie w grze albo klikanie w menu), KLAWIATURA, OPCJE, UKŁAD (edycja przycisków).",
-                                 "In game: top bar – PLAY/MENU (in-game controls or clicking in menus), KEYBOARD, OPTIONS, LAYOUT (button editor)."));
+                  hint.setText(t("Rozdzielczość ekranu pozostaje natywna dla telefonu. Niższa jakość grafiki zmniejsza obciążenie bez zmiany rozmiaru powierzchni SDL. W grze: pasek u góry – GRA/MENU, KLAWIATURA, OPCJE, UKŁAD.",
+                                 "Display stays at the phone native resolution. Lower graphics quality reduces load without changing the SDL surface size. In game: top bar – PLAY/MENU, KEYBOARD, OPTIONS, LAYOUT."));
                   hint.setPadding(0, 30, 0, 0);
                   box.addView(hint);
               }
@@ -1615,9 +1617,9 @@ jobs:
               }
 
               void start() {
-                  sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", spRes.getSelectedItemPosition())
+                  sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", 0)
                       .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
-                      .putString("custom", etCustom.getText().toString()).putString("args", etArgs.getText().toString())
+                      .putString("args", etArgs.getText().toString())
                       .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
                   boolean mp = spMode.getSelectedItemPosition() == 1;
                   File home = getFilesDir(), base = base();
@@ -1629,12 +1631,10 @@ jobs:
                   int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
                   a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
                   a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 0 +set logfile 2");
-                  String cust = etCustom.getText().toString().trim();
-                  String res = cust.isEmpty() ? RES[spRes.getSelectedItemPosition()] : cust;
-                  if (res.contains("x")) {
-                      String[] w = res.split("x");
-                      a.append(" +set r_mode -1 +set r_customwidth ").append(w[0].trim()).append(" +set r_customheight ").append(w[1].trim());
-                  } else a.append(" +set r_mode -2");
+                  // Zachowaj natywny rozmiar powierzchni Android/SDL.
+                  // Rozdzielczosc renderowania nie jest tym samym co rozdzielczosc okna;
+                  // iortcw nie udostepnia tu bezpiecznego, niezaleznego render-scale.
+                  a.append(" +set r_mode -2 +set r_fullscreen 1");
                   int g = spGfx.getSelectedItemPosition();
                   if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
                   else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
