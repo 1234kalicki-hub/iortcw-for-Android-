@@ -55,7 +55,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF
+            -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF -DNO_INIT_CONSTRUCTOR=ON
           cmake --build build -j"$(nproc)"
           GL=$(find . -name 'libGL.so*' -type f | head -1)
           echo "libGL: $GL"
@@ -63,6 +63,8 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/native"
           cp "$GL" "$GITHUB_WORKSPACE/native/libGL.so"
           patchelf --set-soname libGL.so "$GITHUB_WORKSPACE/native/libGL.so"
+          nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -E ' T (initialize_gl4es|glDrawArrays)$'
+          nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -q ' T initialize_gl4es$' || { echo "::error::libGL.so nie eksportuje initialize_gl4es"; exit 1; }
 
       - name: Build iortcw engines (SP + MP)
         run: |
@@ -699,6 +701,8 @@ jobs:
               EditText etFov, etCustom, etArgs;
               CheckBox cbTouch, cbNative;
               LinearLayout box;
+              TextView status;
+              volatile int copiedCount = 0;
 
               String t(String a, String b) { return pl ? a : b; }
               File base() { return new File(getExternalFilesDir(null), "rtcw"); }
@@ -727,6 +731,10 @@ jobs:
                   imp.setText(t("Importuj pk3 z folderu…", "Import pk3 from folder…"));
                   imp.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1));
                   box.addView(imp);
+                  status = new TextView(this);
+                  status.setText("");
+                  status.setPadding(0, 10, 0, 10);
+                  box.addView(status);
 
                   label(t("Tryb gry", "Game mode"));
                   spMode = spin(new String[] { t("Jeden gracz (SP)", "Singleplayer (SP)"), "Multiplayer (MP)" }, "mode");
@@ -829,6 +837,25 @@ jobs:
                   }
               }
 
+              void show(final String m) { runOnUiThread(() -> status.setText(m)); }
+
+              void copyShow(InputStream in, OutputStream os, String name) throws Exception {
+                  byte[] b = new byte[1 << 16];
+                  int r;
+                  long tot = 0, last = 0;
+                  show(t("Kopiuję: ", "Copying: ") + name + " (#" + (copiedCount + 1) + ")");
+                  while ((r = in.read(b)) > 0) {
+                      os.write(b, 0, r);
+                      tot += r;
+                      if (tot - last >= (4 << 20)) {
+                          last = tot;
+                          show(t("Kopiuję: ", "Copying: ") + name + " – " + (tot >> 20) + " MB (#" + (copiedCount + 1) + ")");
+                      }
+                  }
+                  copiedCount++;
+                  show(t("Skopiowano: ", "Copied: ") + name + " (" + (tot >> 20) + " MB)");
+              }
+
               static void copy(InputStream in, OutputStream os) throws Exception {
                   byte[] b = new byte[1 << 16];
                   int r;
@@ -841,11 +868,14 @@ jobs:
                   if (rq == 1 && rs == RESULT_OK && d != null && d.getData() != null) {
                       final Uri tree = d.getData();
                       Toast.makeText(this, t("Kopiuję pliki pk3…", "Copying pk3 files…"), Toast.LENGTH_LONG).show();
+                      copiedCount = 0;
+                      status.setText(t("Szukam plików pk3…", "Looking for pk3 files…"));
                       new Thread(() -> {
                           int n = 0;
                           try { n = walk(tree, DocumentsContract.getTreeDocumentId(tree), new File(base(), "main"), 0); }
-                          catch (Exception e) { }
+                          catch (Exception e) { show(t("Błąd: ", "Error: ") + e); }
                           final int cnt = n;
+                          show(t("Gotowe. Skopiowano plików pk3: ", "Done. pk3 files copied: ") + cnt);
                           runOnUiThread(() -> Toast.makeText(this, t("Skopiowano plików pk3: ", "pk3 files copied: ") + cnt, Toast.LENGTH_LONG).show());
                       }).start();
                   }
@@ -866,7 +896,7 @@ jobs:
                           } else if (name != null && name.toLowerCase().endsWith(".pk3")) {
                               try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id));
                                    OutputStream os = new FileOutputStream(new File(out, name))) {
-                                  copy(in, os);
+                                  copyShow(in, os, name);
                                   n++;
                               }
                           }
