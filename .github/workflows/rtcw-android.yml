@@ -73,6 +73,7 @@ jobs:
           OUT="$GITHUB_WORKSPACE/native"
           GLDIR="$OUT"
           CCX="$TC/aarch64-linux-android24-clang -fcommon -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-deprecated-non-prototype"
+          CXXX="$TC/aarch64-linux-android24-clang++ -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
 
           # aarch64 w q_platform.h (jesli brak)
           for f in $(find SP MP -name q_platform.h); do
@@ -106,7 +107,7 @@ jobs:
             cd "$GITHUB_WORKSPACE/$D"
             rm -rf build
             set +e
-            make -k -j"$(nproc)" PLATFORM=linux ARCH=arm64 CC="$CCX" \
+            make -k -j"$(nproc)" PLATFORM=linux ARCH=arm64 CC="$CCX" CXX="$CXXX" \
               BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 \
               USE_OPENAL=0 USE_CURL=0 USE_CODEC_VORBIS=0 USE_VOIP=0 USE_MUMBLE=0 USE_FREETYPE=0 \
               USE_INTERNAL_LIBS=1 USE_LOCAL_HEADERS=0 USE_RENDERER_DLOPEN=0 \
@@ -124,7 +125,7 @@ jobs:
             echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
             find "$B" -maxdepth 1 -type d
             set +e
-            "$TC/aarch64-linux-android24-clang" -shared -o "$OUT/lib$LIBNAME.so" $OBJS \
+            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS \
               -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
               -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
             LINKRC=${PIPESTATUS[0]}
