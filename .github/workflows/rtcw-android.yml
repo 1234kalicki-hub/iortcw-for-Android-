@@ -16,7 +16,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       SDL_TAG: release-2.30.8
@@ -71,7 +71,8 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
             -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF \
-            -DNOEGL=ON -DNO_INIT_CONSTRUCTOR=ON
+            -DNOEGL=ON -DNO_INIT_CONSTRUCTOR=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build build -j"$(nproc)"
           GL=$(find . -name 'libGL.so*' -type f | head -1)
           echo "libGL: $GL"
