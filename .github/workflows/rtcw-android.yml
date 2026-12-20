@@ -157,7 +157,6 @@ jobs:
           cp "$GITHUB_WORKSPACE"/SDL/android-project/app/src/main/java/org/libsdl/app/*.java "$P/app/src/main/java/org/libsdl/app/"
           JL="$P/app/src/main/jniLibs/arm64-v8a"
           cp "$GITHUB_WORKSPACE"/SDL/out/libs/arm64-v8a/libSDL2.so "$JL/"
-          cp "$GITHUB_WORKSPACE"/SDL/out/libs/arm64-v8a/libhidapi.so "$JL/"
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JL/"
           cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$JL/"
           cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$P/app/src/main/assets/gamelibs/"
@@ -234,7 +233,7 @@ jobs:
               @Override
               protected String[] getLibraries() {
                   boolean mp = getIntent().getBooleanExtra("mp", false);
-                  return new String[] { "c++_shared", "hidapi", "SDL2", "GL", mp ? "wolfmp" : "wolfsp" };
+                  return new String[] { "c++_shared", "SDL2", "GL", mp ? "wolfmp" : "wolfsp" };
               }
 
               @Override
