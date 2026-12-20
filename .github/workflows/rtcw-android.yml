@@ -6,6 +6,8 @@ name: rtcw-android
 #    jakosc grafiki, FOV, edytor cfg, import pk3, argumenty)
 #  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
 #    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
+#  - zyroskop (wl./wyl. przyciskiem na pasku lub na ekranie, czulosc + odwracanie osi w OPCJACH),
+#    tryb przelacznika per przycisk, plywajacy joystick, auto-bieg, wibracja, skalowanie przyciskow
 #  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
 # Wynik: artefakt rtcw-android-apk (app-debug.apk)
 
@@ -347,6 +349,7 @@ jobs:
           import android.widget.FrameLayout;
           import android.widget.LinearLayout;
           import android.widget.SeekBar;
+          import android.widget.Toast;
           import android.widget.RelativeLayout;
           import android.view.SurfaceView;
           import android.graphics.Point;
@@ -370,7 +373,7 @@ jobs:
               }
 
               private TouchPad pad;
-              private Button toggle, kbBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+              private Button toggle, gyroBtn, kbBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
               private int state = S_MENU;
               private boolean pl = true;
 
@@ -485,6 +488,8 @@ jobs:
                   addKey(t("OGIEŃ (lewy przycisk myszy)", "FIRE (left mouse button)"), TouchPad.K_FIRE);
                   addKey(t("CELUJ (prawy przycisk myszy)", "AIM (right mouse button)"), TouchPad.K_MOUSE2);
                   addKey(t("MYSZ3 (środkowy przycisk)", "MOUSE3 (middle button)"), TouchPad.K_MOUSE3);
+                  addKey(t("GYRO (włącz/wyłącz żyroskop)", "GYRO (toggle gyroscope)"), TouchPad.K_GYRO);
+                  addKey(t("G-HOLD (żyroskop tylko gdy przytrzymasz)", "G-HOLD (gyroscope only while held)"), TouchPad.K_GYRO_HOLD);
                   addKey(t("SPACJA", "SPACE"), KeyEvent.KEYCODE_SPACE);
                   addKey("ENTER", KeyEvent.KEYCODE_ENTER);
                   addKey("TAB", KeyEvent.KEYCODE_TAB);
@@ -564,6 +569,15 @@ jobs:
                   toggle = makeBarButton(t("GRA", "PLAY"), v ->
                       applyState(state == S_GAME ? S_MENU : S_GAME));
 
+                  gyroBtn = makeBarButton("", v -> {
+                      if (!pad.hasGyro()) {
+                          Toast.makeText(this, t("Brak żyroskopu w tym urządzeniu", "No gyroscope on this device"),
+                              Toast.LENGTH_SHORT).show();
+                      } else {
+                          pad.setGyroOn(!pad.isGyroOn());
+                      }
+                  });
+
                   // pokazuje klawiature ekranowa (tekst trafia do konsoli, czatu, pol w menu)
                   kbBtn = makeBarButton(t("KLAWIATURA", "KEYBOARD"), v ->
                       SDLActivity.showTextInput(0, 0, 100, 100));
@@ -591,6 +605,7 @@ jobs:
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
                   bar.addView(toggle);
+                  bar.addView(gyroBtn);
                   bar.addView(kbBtn);
                   bar.addView(optBtn);
                   bar.addView(editBtn);
@@ -610,6 +625,16 @@ jobs:
                       ViewGroup.LayoutParams.MATCH_PARENT));
               }
 
+              private void updateGyroBtn() {
+                  if (gyroBtn == null || pad == null) return;
+                  gyroBtn.setText(t("ŻYRO: ", "GYRO: ") + (pad.isGyroOn() ? "ON" : "OFF"));
+              }
+
+              @Override
+              public void onGyroChanged(boolean on) {
+                  runOnUiThread(this::updateGyroBtn);
+              }
+
               private void setVisible(View v, boolean show) {
                   v.setVisibility(show ? View.VISIBLE : View.GONE);
               }
@@ -623,6 +648,8 @@ jobs:
                   toggle.setText(s == S_GAME ? "MENU" : t("GRA", "PLAY"));
 
                   setVisible(toggle, s != S_EDIT);
+                  setVisible(gyroBtn, s == S_GAME);
+                  updateGyroBtn();
                   setVisible(kbBtn, s == S_MENU);
                   setVisible(optBtn, s == S_MENU);
                   setVisible(editBtn, s == S_MENU);
@@ -660,18 +687,70 @@ jobs:
                       .setPositiveButton("OK", (d, w) -> pad.saveSettings()).show();
               }
 
+              private String onoff(boolean b) {
+                  return b ? t("WŁ.", "ON") : t("WYŁ.", "OFF");
+              }
+
               private void showOptions() {
                   final String[] items = {
                       t("Przezroczystość przycisków", "Button opacity"),
-                      t("Czułość rozglądania", "Look sensitivity")
+                      t("Czułość rozglądania", "Look sensitivity"),
+                      t("Czułość żyroskopu", "Gyro sensitivity"),
+                      t("Żyroskop: odwróć oś pionową: ", "Gyro: invert vertical axis: ") + onoff(pad.isGyroInvY()),
+                      t("Żyroskop: odwróć oś poziomą: ", "Gyro: invert horizontal axis: ") + onoff(pad.isGyroInvX()),
+                      t("Rozmiar przycisków", "Button size"),
+                      t("Rozmiar joysticka", "Joystick size"),
+                      t("Joystick pływający: ", "Floating joystick: ") + onoff(pad.isFloatJoy()),
+                      t("Auto-bieg (joystick do oporu): ", "Auto-sprint (stick to the edge): ") + onoff(pad.isAutoRun()),
+                      t("Wibracja przy dotyku: ", "Haptic feedback: ") + onoff(pad.isHaptic()),
+                      t("Wolniejsze rozglądanie przy celowaniu: ", "Slower look while aiming: ") + onoff(pad.isAdsSlow())
                   };
                   new AlertDialog.Builder(this).setItems(items, (d, w) -> {
-                      if (w == 0) {
-                          seek(items[0], 90, (int) (pad.getAlpha2() * 100) - 10,
-                              v -> pad.setAlpha2((v + 10) / 100f));
-                      } else {
-                          seek(items[1], 40, (int) ((pad.getSens() - 0.25f) * 20),
-                              v -> pad.setSens(0.25f + v / 20f));
+                      switch (w) {
+                          case 0:
+                              seek(items[0], 90, (int) (pad.getAlpha2() * 100) - 10,
+                                  v -> pad.setAlpha2((v + 10) / 100f));
+                              break;
+                          case 1:
+                              seek(items[1], 40, (int) ((pad.getSens() - 0.25f) * 20),
+                                  v -> pad.setSens(0.25f + v / 20f));
+                              break;
+                          case 2:
+                              seek(items[2], 49, (int) ((pad.getGyroSens() - 0.1f) * 10),
+                                  v -> pad.setGyroSens(0.1f + v / 10f));
+                              break;
+                          case 3:
+                              pad.setGyroInvY(!pad.isGyroInvY());
+                              showOptions();
+                              break;
+                          case 4:
+                              pad.setGyroInvX(!pad.isGyroInvX());
+                              showOptions();
+                              break;
+                          case 5:
+                              seek(items[5], 100, (int) ((pad.getBtnScale() - 0.6f) * 100),
+                                  v -> pad.setBtnScale(0.6f + v / 100f));
+                              break;
+                          case 6:
+                              seek(items[6], 100, (int) ((pad.getJoyScale() - 0.6f) * 100),
+                                  v -> pad.setJoyScale(0.6f + v / 100f));
+                              break;
+                          case 7:
+                              pad.setFloatJoy(!pad.isFloatJoy());
+                              showOptions();
+                              break;
+                          case 8:
+                              pad.setAutoRun(!pad.isAutoRun());
+                              showOptions();
+                              break;
+                          case 9:
+                              pad.setHaptic(!pad.isHaptic());
+                              showOptions();
+                              break;
+                          default:
+                              pad.setAdsSlow(!pad.isAdsSlow());
+                              showOptions();
+                              break;
                       }
                   }).show();
               }
@@ -689,7 +768,11 @@ jobs:
                   runOnUiThread(() -> {
                       String[] items = {
                           t("Większy", "Bigger"), t("Mniejszy", "Smaller"),
-                          t("Zmień klawisz", "Change key"), t("Usuń", "Delete")
+                          t("Zmień klawisz", "Change key"),
+                          pad.isToggle(index)
+                              ? t("Tryb: PRZEŁĄCZNIK (zmień na przytrzymanie)", "Mode: TOGGLE (switch to hold)")
+                              : t("Tryb: PRZYTRZYMANIE (zmień na przełącznik)", "Mode: HOLD (switch to toggle)"),
+                          t("Usuń", "Delete")
                       };
                       new AlertDialog.Builder(this)
                           .setTitle(t("Przycisk: ", "Button: ") + pad.buttonLabel(index))
@@ -700,6 +783,8 @@ jobs:
                                   pad.resizeButton(index, -6);
                               } else if (which == 2) {
                                   showKeyDialog((label, code) -> pad.setButtonKey(index, label, code));
+                              } else if (which == 3) {
+                                  pad.setToggle(index, !pad.isToggle(index));
                               } else {
                                   pad.removeButton(index);
                               }
@@ -718,9 +803,16 @@ jobs:
           import android.content.SharedPreferences;
           import android.graphics.Canvas;
           import android.graphics.Paint;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.view.HapticFeedbackConstants;
           import android.view.KeyEvent;
           import android.view.MotionEvent;
+          import android.view.Surface;
           import android.view.View;
+          import android.view.WindowManager;
 
           import org.libsdl.app.SDLActivity;
 
@@ -733,19 +825,24 @@ jobs:
            *  - tryb MENU: strzalki + ENTER + ESC, a dotkniecie gdziekolwiek = klikniecie myszka w menu gry
            *  - tryb EDYCJI: przeciaganie, rozmiar, zmiana klawisza, dodawanie i usuwanie przyciskow
            */
-          public class TouchPad extends View {
+          public class TouchPad extends View implements SensorEventListener {
               public interface Listener {
                   void onEsc();
 
                   void onEditTap(int index);
+
+                  void onGyroChanged(boolean on);
               }
 
               // kody "klawiszy" myszy w ukladzie przyciskow (reszta = Android KeyEvent keycode)
               public static final int K_FIRE = 0;     // lewy przycisk myszy
               public static final int K_MOUSE2 = -2;  // prawy przycisk myszy
               public static final int K_MOUSE3 = -3;  // srodkowy przycisk myszy
+              public static final int K_GYRO = -10;       // przycisk: wlacz/wylacz zyroskop
+              public static final int K_GYRO_HOLD = -11;  // przycisk: zyroskop dziala tylko gdy przytrzymany
+              private static final float GYRO_COUNTS_PER_DEG = 9.1f;  // ~1:1 przy domyslnym sensitivity 5 i m_yaw 0.022
 
-              private static final int LAYOUT_VER = 2;
+              private static final int LAYOUT_VER = 3;
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -762,6 +859,8 @@ jobs:
                   float cx, cy, r;   // pozycja i promien w pikselach
                   int pointer = -1;
                   float lastX, lastY;
+                  boolean toggle;    // tryb przelacznika (klik = wcisniete, kolejny klik = puszczone)
+                  boolean latched;
 
                   Btn(String label, int key, float fx, float fy, float rdp) {
                       this.label = label;
@@ -791,6 +890,16 @@ jobs:
 
               private float alpha = 0.5f;   // przezroczystosc nakladki (0.1 - 1.0)
               private float sens = 1.0f;    // czulosc rozgladania
+              private float gyroSens = 1.0f;
+              private boolean gyroOn, gyroHold, gyroInvX, gyroInvY;
+              private float btnScale = 1.0f, joyScale = 1.0f;
+              private boolean floatJoy, autoRun, haptic = true, adsSlow = true;
+              private boolean autoShift;
+              private SensorManager sm;
+              private Sensor gyroSensor, gravSensor;
+              private boolean sensorsOn, gvOk;
+              private long gyroLastTs;
+              private final float[] gv = new float[3];
 
               private int sw = 1, sh = 1;
               private float vpl, vpt, vpw, vph;   // prostokat obrazu gry (przy czarnych pasach); 0 = caly ekran
@@ -821,6 +930,24 @@ jobs:
                   pl = ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).getString("lang", "pl").equals("pl");
                   alpha = prefs.getFloat("alpha2", 0.5f);
                   sens = prefs.getFloat("sens2", 1.0f);
+                  gyroSens = prefs.getFloat("gyro_sens", 1.0f);
+                  gyroOn = prefs.getBoolean("gyro_on", false);
+                  gyroInvX = prefs.getBoolean("gyro_invx", false);
+                  gyroInvY = prefs.getBoolean("gyro_invy", false);
+                  btnScale = prefs.getFloat("btn_scale", 1.0f);
+                  joyScale = prefs.getFloat("joy_scale", 1.0f);
+                  floatJoy = prefs.getBoolean("float_joy", false);
+                  autoRun = prefs.getBoolean("auto_run", false);
+                  haptic = prefs.getBoolean("haptic", true);
+                  adsSlow = prefs.getBoolean("ads_slow", true);
+
+                  sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
+                  if (sm != null) {
+                      gyroSensor = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                      gravSensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY);
+                      if (gravSensor == null) gravSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  }
+                  if (gyroSensor == null) gyroOn = false;
 
                   ring.setStyle(Paint.Style.STROKE);
                   ring.setStrokeWidth(2.5f * dp);
@@ -874,7 +1001,253 @@ jobs:
               }
 
               public void saveSettings() {
-                  prefs.edit().putFloat("alpha2", alpha).putFloat("sens2", sens).apply();
+                  prefs.edit().putFloat("alpha2", alpha).putFloat("sens2", sens)
+                      .putFloat("gyro_sens", gyroSens).putBoolean("gyro_on", gyroOn)
+                      .putBoolean("gyro_invx", gyroInvX).putBoolean("gyro_invy", gyroInvY)
+                      .putFloat("btn_scale", btnScale).putFloat("joy_scale", joyScale)
+                      .putBoolean("float_joy", floatJoy).putBoolean("auto_run", autoRun)
+                      .putBoolean("haptic", haptic).putBoolean("ads_slow", adsSlow).apply();
+              }
+
+              public float getGyroSens() {
+                  return gyroSens;
+              }
+
+              public void setGyroSens(float v) {
+                  gyroSens = Math.max(0.1f, Math.min(6f, v));
+              }
+
+              public boolean isGyroInvX() {
+                  return gyroInvX;
+              }
+
+              public void setGyroInvX(boolean v) {
+                  gyroInvX = v;
+                  saveSettings();
+              }
+
+              public boolean isGyroInvY() {
+                  return gyroInvY;
+              }
+
+              public void setGyroInvY(boolean v) {
+                  gyroInvY = v;
+                  saveSettings();
+              }
+
+              public float getBtnScale() {
+                  return btnScale;
+              }
+
+              public void setBtnScale(float v) {
+                  btnScale = clamp(v, 0.6f, 1.6f);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public float getJoyScale() {
+                  return joyScale;
+              }
+
+              public void setJoyScale(float v) {
+                  joyScale = clamp(v, 0.6f, 1.6f);
+                  layoutPx();
+                  invalidate();
+              }
+
+              public boolean isFloatJoy() {
+                  return floatJoy;
+              }
+
+              public void setFloatJoy(boolean v) {
+                  floatJoy = v;
+                  saveSettings();
+              }
+
+              public boolean isAutoRun() {
+                  return autoRun;
+              }
+
+              public void setAutoRun(boolean v) {
+                  autoRun = v;
+                  if (!v) setAutoShift(false);
+                  saveSettings();
+              }
+
+              public boolean isHaptic() {
+                  return haptic;
+              }
+
+              public void setHaptic(boolean v) {
+                  haptic = v;
+                  saveSettings();
+              }
+
+              public boolean isAdsSlow() {
+                  return adsSlow;
+              }
+
+              public void setAdsSlow(boolean v) {
+                  adsSlow = v;
+                  saveSettings();
+              }
+
+              // ------------------------------------------------------------------ zyroskop
+
+              public boolean hasGyro() {
+                  return gyroSensor != null;
+              }
+
+              public boolean isGyroOn() {
+                  return gyroOn;
+              }
+
+              public void setGyroOn(boolean on) {
+                  if (on && gyroSensor == null) on = false;
+                  gyroOn = on;
+                  saveSettings();
+                  updateSensor();
+                  invalidate();
+                  if (listener != null) listener.onGyroChanged(on);
+              }
+
+              // zyroskop dziala tylko w trybie GRA (nie w menu, nie w edycji ukladu) i gdy okno ma fokus
+              private void updateSensor() {
+                  boolean want = sm != null && gyroSensor != null && (gyroOn || gyroHold)
+                      && !menuMode && !editMode && hasWindowFocus() && isAttachedToWindow();
+                  if (want == sensorsOn) return;
+                  sensorsOn = want;
+                  if (want) {
+                      gyroLastTs = 0;
+                      gvOk = false;
+                      sm.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
+                      if (gravSensor != null) sm.registerListener(this, gravSensor, SensorManager.SENSOR_DELAY_GAME);
+                  } else if (sm != null) {
+                      sm.unregisterListener(this);
+                  }
+              }
+
+              private int displayRotation() {
+                  try {
+                      WindowManager wm = (WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE);
+                      return wm.getDefaultDisplay().getRotation();
+                  } catch (Exception e) {
+                      return Surface.ROTATION_90;
+                  }
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor sensor, int accuracy) {
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent e) {
+                  int type = e.sensor.getType();
+                  if (type == Sensor.TYPE_GRAVITY) {
+                      gv[0] = e.values[0];
+                      gv[1] = e.values[1];
+                      gv[2] = e.values[2];
+                      gvOk = true;
+                      return;
+                  }
+                  if (type == Sensor.TYPE_ACCELEROMETER) {
+                      if (!gvOk) {
+                          gv[0] = e.values[0];
+                          gv[1] = e.values[1];
+                          gv[2] = e.values[2];
+                      } else {
+                          for (int i = 0; i < 3; i++) gv[i] = gv[i] * 0.9f + e.values[i] * 0.1f;
+                      }
+                      gvOk = true;
+                      return;
+                  }
+                  if (type != Sensor.TYPE_GYROSCOPE) return;
+
+                  long ts = e.timestamp;
+                  float dt = (ts - gyroLastTs) * 1e-9f;
+                  gyroLastTs = ts;
+                  if (dt <= 0f || dt > 0.1f) return;
+
+                  float wx = e.values[0];
+                  float wy = e.values[1];
+                  float wz = e.values[2];
+                  boolean r270 = displayRotation() == Surface.ROTATION_270;
+
+                  // obrot w prawo/lewo: skladowa wektora obrotu wzdluz pionu swiata (dziala tez gdy telefon jest pochylony)
+                  // gv = wektor "w gore" w ukladzie urzadzenia; obrot w lewo (przeciwnie do zegara patrzac z gory) = dodatni
+                  float yaw;
+                  float gn = (float) Math.sqrt(gv[0] * gv[0] + gv[1] * gv[1] + gv[2] * gv[2]);
+                  if (gvOk && gn > 1f) {
+                      yaw = -(wx * gv[0] + wy * gv[1] + wz * gv[2]) / gn;
+                  } else {
+                      yaw = r270 ? wx : -wx;
+                  }
+                  // przechylenie gora/dol: obrot wokol osi "prawo" ekranu
+                  float pitch = r270 ? -wy : wy;
+
+                  if (gyroInvX) yaw = -yaw;
+                  if (gyroInvY) pitch = -pitch;
+
+                  final float dead = 0.006f;   // rad/s - odfiltrowuje szum i dryf
+                  if (Math.abs(yaw) < dead) yaw = 0f;
+                  if (Math.abs(pitch) < dead) pitch = 0f;
+                  if (yaw == 0f && pitch == 0f) return;
+
+                  float k = 57.29578f * GYRO_COUNTS_PER_DEG * gyroSens * adsK() * dt;
+                  lookRaw(yaw * k, pitch * k);
+              }
+
+              private void setAutoShift(boolean on) {
+                  if (on == autoShift) return;
+                  autoShift = on;
+                  if (on) SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_SHIFT_LEFT);
+                  else SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_SHIFT_LEFT);
+              }
+
+              private void buzz() {
+                  if (!haptic) return;
+                  try {
+                      performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY,
+                          HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                  } catch (Exception ex) {
+                      // ignoruj
+                  }
+              }
+
+              private float adsK() {
+                  return (adsSlow && (mouseMask & MotionEvent.BUTTON_SECONDARY) != 0) ? 0.65f : 1f;
+              }
+
+              private void restoreJoy() {
+                  joyCx = joyFx * sw;
+                  joyCy = joyFy * sh;
+                  mx = joyCx;
+                  my = joyCy;
+              }
+
+              private static boolean isSpecial(int key) {
+                  return key <= -10;
+              }
+
+              private boolean isLatch(Btn b) {
+                  return b.toggle && !isSpecial(b.key);
+              }
+
+              private boolean isOn(Btn b) {
+                  return b.pointer >= 0 || b.latched || (b.key == K_GYRO && gyroOn);
+              }
+
+              public boolean isToggle(int i) {
+                  ArrayList<Btn> l = editList();
+                  return i >= 0 && i < l.size() && l.get(i).toggle;
+              }
+
+              public void setToggle(int i, boolean on) {
+                  ArrayList<Btn> l = editList();
+                  if (i < 0 || i >= l.size()) return;
+                  l.get(i).toggle = on;
+                  saveLayout(editGame);
+                  invalidate();
               }
 
               // ---------------------------------------------------------------- tryby
@@ -885,6 +1258,7 @@ jobs:
                   if (m == menuMode) return;
                   releaseAll();
                   menuMode = m;
+                  updateSensor();
                   invalidate();
               }
 
@@ -894,6 +1268,7 @@ jobs:
                   editMode = on;
                   dragBtn = null;
                   dragJoy = false;
+                  updateSensor();
                   invalidate();
               }
 
@@ -941,6 +1316,7 @@ jobs:
                       gameBtns.add(mk("TAB", KeyEvent.KEYCODE_TAB, 50 * d, 48 * d, 28));
                       gameBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
                       addQuickButtons(gameBtns);
+                      addGyroButton(gameBtns);
                   } else {
                       // czysty profil menu: strzalki + ENTER + ESC
                       // reszta ekranu = lewy przycisk myszy (wybieranie pozycji w menu gry)
@@ -961,6 +1337,11 @@ jobs:
                   float d = dp;
                   list.add(mk("QSAVE", KeyEvent.KEYCODE_F5, sw - 125 * d, 48 * d, 28));
                   list.add(mk("QLOAD", KeyEvent.KEYCODE_F9, sw - 200 * d, 48 * d, 28));
+              }
+
+              // przycisk wlaczajacy / wylaczajacy zyroskop (mozna go przesunac w edytorze ukladu)
+              private void addGyroButton(ArrayList<Btn> list) {
+                  list.add(mk("GYRO", K_GYRO, sw - 275 * dp, 48 * dp, 28));
               }
 
               public void setViewport(float l, float t, float w, float h) {
@@ -1007,9 +1388,11 @@ jobs:
                           for (String e : s.split(";")) {
                               if (e.isEmpty()) continue;
                               String[] p = e.split("\\|");
-                              list.add(new Btn(dec(p[0]), Integer.parseInt(p[1]),
+                              Btn nb = new Btn(dec(p[0]), Integer.parseInt(p[1]),
                                   Float.parseFloat(p[2]), Float.parseFloat(p[3]),
-                                  Float.parseFloat(p[4])));
+                                  Float.parseFloat(p[4]));
+                              nb.toggle = p.length > 5 && p[5].equals("1");
+                              list.add(nb);
                           }
                           ok = true;
                       } catch (Exception ex) {
@@ -1031,8 +1414,13 @@ jobs:
                           }
                       }
                   }
-                  if (game && ok && ver < 2) {
-                      addQuickButtons(list);
+                  if (game && ok && ver < LAYOUT_VER) {
+                      if (ver < 2) addQuickButtons(list);
+                      boolean hasGyroBtn = false;
+                      for (Btn b : list) {
+                          if (b.key == K_GYRO) hasGyroBtn = true;
+                      }
+                      if (!hasGyroBtn) addGyroButton(list);
                       saveLayout(true);
                   }
               }
@@ -1043,7 +1431,8 @@ jobs:
                   for (Btn b : list) {
                       if (sb.length() > 0) sb.append(';');
                       sb.append(enc(b.label)).append('|').append(b.key).append('|')
-                          .append(b.fx).append('|').append(b.fy).append('|').append(b.rdp);
+                          .append(b.fx).append('|').append(b.fy).append('|').append(b.rdp)
+                          .append('|').append(b.toggle ? 1 : 0);
                   }
                   SharedPreferences.Editor ed = prefs.edit();
                   ed.putInt("pad_ver", LAYOUT_VER);
@@ -1055,7 +1444,7 @@ jobs:
               private void layoutPx() {
                   for (Btn b : gameBtns) place(b);
                   for (Btn b : menuBtns) place(b);
-                  joyR = 68 * dp;
+                  joyR = 68 * dp * joyScale;
                   joyCx = joyFx * sw;
                   joyCy = joyFy * sh;
                   mx = joyCx;
@@ -1065,7 +1454,7 @@ jobs:
               private void place(Btn b) {
                   b.cx = b.fx * sw;
                   b.cy = b.fy * sh;
-                  b.r = b.rdp * dp;
+                  b.r = b.rdp * dp * btnScale;
               }
 
               private static float clamp(float v, float lo, float hi) {
@@ -1135,12 +1524,30 @@ jobs:
               public void onWindowFocusChanged(boolean hasFocus) {
                   super.onWindowFocusChanged(hasFocus);
                   if (!hasFocus) releaseAll();
+                  updateSensor();
+              }
+
+              @Override
+              protected void onAttachedToWindow() {
+                  super.onAttachedToWindow();
+                  updateSensor();
+              }
+
+              @Override
+              protected void onDetachedFromWindow() {
+                  sensorsOn = true;   // wymusza wyrejestrowanie
+                  gyroHold = false;
+                  boolean g = gyroOn;
+                  gyroOn = false;
+                  updateSensor();
+                  gyroOn = g;
+                  super.onDetachedFromWindow();
               }
 
               // ----------------------------------------------------------- sterowanie
 
               private static boolean isMouse(int key) {
-                  return key <= 0;
+                  return key == K_FIRE || key == K_MOUSE2 || key == K_MOUSE3;
               }
 
               private static int mouseBit(int key) {
@@ -1161,6 +1568,15 @@ jobs:
               }
 
               private void press(Btn b) {
+                  if (b.key == K_GYRO) {
+                      setGyroOn(!gyroOn);
+                      return;
+                  }
+                  if (b.key == K_GYRO_HOLD) {
+                      gyroHold = true;
+                      updateSensor();
+                      return;
+                  }
                   if (isMouse(b.key)) {
                       mouseDown(mouseBit(b.key));
                   } else {
@@ -1169,6 +1585,12 @@ jobs:
               }
 
               private void release(Btn b) {
+                  if (b.key == K_GYRO) return;
+                  if (b.key == K_GYRO_HOLD) {
+                      gyroHold = false;
+                      updateSensor();
+                      return;
+                  }
                   if (isMouse(b.key)) {
                       mouseUp(mouseBit(b.key));
                   } else {
@@ -1181,6 +1603,7 @@ jobs:
 
               private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
                   boolean[] n = {w, a, s, d};
+                  if (!w && !a && !s && !d) setAutoShift(false);
                   for (int i = 0; i < 4; i++) {
                       if (n[i] != ks[i]) {
                           ks[i] = n[i];
@@ -1208,11 +1631,21 @@ jobs:
                   float ny = dy / joyR;
 
                   setMoveKeys(ny < -dead, nx < -dead, ny > dead, nx > dead);
+
+                  if (autoRun) {
+                      float mag = (float) Math.sqrt(nx * nx + ny * ny);
+                      setAutoShift(ny < -0.6f && mag > (autoShift ? 0.85f : 0.97f));
+                  }
               }
 
               private void look(float dx, float dy) {
-                  accX += dx * sens;
-                  accY += dy * sens;
+                  float k = sens * adsK();
+                  lookRaw(dx * k, dy * k);
+              }
+
+              private void lookRaw(float dx, float dy) {
+                  accX += dx;
+                  accY += dy;
                   int ix = (int) accX;
                   int iy = (int) accY;
                   if (ix != 0 || iy != 0) {
@@ -1260,7 +1693,14 @@ jobs:
                           b.pointer = id;
                           b.lastX = x;
                           b.lastY = y;
-                          press(b);
+                          buzz();
+                          if (isLatch(b)) {
+                              b.latched = !b.latched;
+                              if (b.latched) press(b);
+                              else release(b);
+                          } else {
+                              press(b);
+                          }
                           return true;
                       }
                   }
@@ -1274,6 +1714,17 @@ jobs:
                   float dx = x - joyCx;
                   float dy = y - joyCy;
                   if (movePtr < 0 && dx * dx + dy * dy <= (joyR + 40 * dp) * (joyR + 40 * dp)) {
+                      movePtr = id;
+                      updateMoveFromStick(x, y);
+                      return true;
+                  }
+
+                  // joystick pływający: dotyk w lewej czesci ekranu ustawia srodek joysticka pod palcem
+                  if (floatJoy && movePtr < 0 && x < sw * 0.40f) {
+                      joyCx = clamp(x, joyR * 0.6f, sw * 0.40f);
+                      joyCy = clamp(y, joyR * 0.6f, sh - joyR * 0.6f);
+                      mx = joyCx;
+                      my = joyCy;
                       movePtr = id;
                       updateMoveFromStick(x, y);
                       return true;
@@ -1322,14 +1773,13 @@ jobs:
                   for (Btn b : active()) {
                       if (b.pointer == id) {
                           b.pointer = -1;
-                          release(b);
+                          if (!isLatch(b)) release(b);
                       }
                   }
 
                   if (id == movePtr) {
                       movePtr = -1;
-                      mx = joyCx;
-                      my = joyCy;
+                      restoreJoy();
                       setMoveKeys(false, false, false, false);
                   }
 
@@ -1351,6 +1801,10 @@ jobs:
                       for (Btn b : arr) {
                           if (b.pointer >= 0) {
                               b.pointer = -1;
+                              if (!isLatch(b)) release(b);
+                          }
+                          if (b.latched) {
+                              b.latched = false;
                               release(b);
                           }
                       }
@@ -1365,9 +1819,11 @@ jobs:
                       mouseMask = 0;
                       SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
                   }
-                  mx = joyCx;
-                  my = joyCy;
+                  restoreJoy();
                   setMoveKeys(false, false, false, false);
+                  setAutoShift(false);
+                  gyroHold = false;
+                  updateSensor();
                   invalidate();
               }
 
@@ -1507,6 +1963,8 @@ jobs:
                       col = (b == dragBtn) ? 0xAAFFFF00 : 0x55FFFFFF;
                   } else if (b.key == K_FIRE) {
                       col = pressed ? 0xCCFF2222 : 0x88CC3333;
+                  } else if (b.key == K_GYRO || b.key == K_GYRO_HOLD) {
+                      col = pressed ? 0xCC22CC55 : 0x55FFFFFF;
                   } else {
                       col = pressed ? 0x99FF4444 : 0x55FFFFFF;
                   }
@@ -1525,6 +1983,12 @@ jobs:
                   c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
 
                   if (edit) c.drawCircle(b.cx, b.cy, b.r, editRing);
+
+                  if (edit && b.toggle) {
+                      text.setTextSize(Math.max(10 * dp, b.r * 0.35f));
+                      text.setColor(0xFFFFFF00);
+                      c.drawText("T", b.cx + b.r * 0.62f, b.cy - b.r * 0.45f, text);
+                  }
               }
 
               private void drawStick(Canvas c, boolean edit) {
@@ -1568,7 +2032,7 @@ jobs:
                   if (!menuMode) drawStick(c, false);
 
                   for (Btn b : active()) {
-                      drawBtn(c, b, b.pointer >= 0, false);
+                      drawBtn(c, b, isOn(b), false);
                   }
               }
           }
