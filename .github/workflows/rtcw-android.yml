@@ -2,7 +2,8 @@ name: rtcw-android
 
 # Buduje iortcw (SP + MP) jako APK na Androida (arm64-v8a):
 #  - silnik z Makefile repo (cross-compile NDK), SDL2 2.30.x, OpenGL przez gl4es
-#  - launcher (PL/EN, SP/MP, natywna rozdzielczosc ekranu, jakosc grafiki, FOV, import pk3, argumenty)
+#  - launcher (PL/EN, SP/MP, nick gracza, skalowanie obrazu (100%/50%/33%/640x480/wlasna) z czarnymi pasami,
+#    jakosc grafiki, FOV, edytor cfg, import pk3, argumenty)
 #  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
 #    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
 #  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
@@ -141,6 +142,10 @@ jobs:
               '\t\t\tset_getprocaddress( SDL_GL_GetProcAddress );\n'
               '\t\t\tset_getmainfbsize( GLimp_GL4ES_GetMainFBSize );\n'
               '\t\t\tinitialize_gl4es();\n'
+              '\t\t\t{ int dw = 0, dh = 0; SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );\n'
+              '\t\t\t  if ( dw > 0 && dh > 0 && ( dw != glConfig.vidWidth || dh != glConfig.vidHeight ) ) {\n'
+              '\t\t\t    ri.Printf( PRINT_ALL, "Surface %dx%d differs from mode %dx%d - using surface size\\n", dw, dh, glConfig.vidWidth, glConfig.vidHeight );\n'
+              '\t\t\t    glConfig.vidWidth = dw; glConfig.vidHeight = dh; glConfig.windowAspect = (float)dw / (float)dh; } }\n'
               '#endif\n'
               '\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n')
           # zamkniecie gl4es przed usunieciem kontekstu (vid_restart)
@@ -342,6 +347,9 @@ jobs:
           import android.widget.FrameLayout;
           import android.widget.LinearLayout;
           import android.widget.SeekBar;
+          import android.widget.RelativeLayout;
+          import android.view.SurfaceView;
+          import android.graphics.Point;
 
           import org.libsdl.app.SDLActivity;
 
@@ -390,15 +398,61 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   pl = getSharedPreferences("launcher", MODE_PRIVATE).getString("lang", "pl").equals("pl");
+                  int[] vp = applyRenderSize();
 
                   if (getIntent().getBooleanExtra("touch", true)) {
                       buildKeys();
                       addOverlay();
+                      if (vp != null) pad.setViewport(vp[0], vp[1], vp[2], vp[3]);
                       // start od razu w mapie (+map ...) = tryb GRA, w przeciwnym razie MENU
                       String args = getIntent().getStringExtra("args");
                       boolean goGame = args != null && args.toLowerCase().matches("(?s).*(^|\\s)\\+(map|devmap|spmap|spdevmap|load)\\s.*");
                       applyState(goGame ? S_GAME : S_MENU);
                   }
+              }
+
+              /**
+               * Skalowanie obrazu: powierzchnia gry dostaje STALY rozmiar (resW x resH, takie same jak r_customwidth/height
+               * w silniku), a Android rozciaga ja sprzetowo na caly ekran. Silnik rysuje wiec w pelnej powierzchni
+               * (bez malego obrazka w rogu). Przy "zachowaj proporcje" powierzchnia jest centrowana z czarnymi pasami.
+               * Zwraca prostokat obrazu {left, top, w, h} w pikselach ekranu albo null (obraz na caly ekran).
+               */
+              private int[] applyRenderSize() {
+                  int rw = getIntent().getIntExtra("resW", 0);
+                  int rh = getIntent().getIntExtra("resH", 0);
+                  if (rw <= 0 || rh <= 0) return null;
+
+                  View cv = SDLActivity.getContentView();
+                  SurfaceView sv = null;
+                  if (cv instanceof ViewGroup) {
+                      ViewGroup g = (ViewGroup) cv;
+                      for (int i = 0; i < g.getChildCount(); i++) {
+                          if (g.getChildAt(i) instanceof SurfaceView) {
+                              sv = (SurfaceView) g.getChildAt(i);
+                              break;
+                          }
+                      }
+                  }
+                  if (sv == null) return null;
+
+                  sv.getHolder().setFixedSize(rw, rh);
+
+                  if (!getIntent().getBooleanExtra("keepAr", true)) return null;
+
+                  Point p = new Point();
+                  getWindowManager().getDefaultDisplay().getRealSize(p);
+                  int scrW = Math.max(p.x, p.y);
+                  int scrH = Math.min(p.x, p.y);
+                  float sc = Math.min(scrW / (float) rw, scrH / (float) rh);
+                  int vw = Math.round(rw * sc);
+                  int vh = Math.round(rh * sc);
+                  if (Math.abs(vw - scrW) < 3 && Math.abs(vh - scrH) < 3) return null;
+                  if (!(sv.getParent() instanceof RelativeLayout)) return null;
+
+                  RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(vw, vh);
+                  lp.addRule(RelativeLayout.CENTER_IN_PARENT);
+                  sv.setLayoutParams(lp);
+                  return new int[] { (scrW - vw) / 2, (scrH - vh) / 2, vw, vh };
               }
 
               @Override
@@ -691,7 +745,7 @@ jobs:
               public static final int K_MOUSE2 = -2;  // prawy przycisk myszy
               public static final int K_MOUSE3 = -3;  // srodkowy przycisk myszy
 
-              private static final int LAYOUT_VER = 1;
+              private static final int LAYOUT_VER = 2;
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -739,6 +793,7 @@ jobs:
               private float sens = 1.0f;    // czulosc rozgladania
 
               private int sw = 1, sh = 1;
+              private float vpl, vpt, vpw, vph;   // prostokat obrazu gry (przy czarnych pasach); 0 = caly ekran
               private float joyFx, joyFy;
               private float joyCx, joyCy, joyR;
               private int movePtr = -1;
@@ -885,6 +940,7 @@ jobs:
                       gameBtns.add(mk(t("BROŃ−", "WEAP−"), KeyEvent.KEYCODE_LEFT_BRACKET, 55 * d, h - 280 * d, 32));
                       gameBtns.add(mk("TAB", KeyEvent.KEYCODE_TAB, 50 * d, 48 * d, 28));
                       gameBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
+                      addQuickButtons(gameBtns);
                   } else {
                       // czysty profil menu: strzalki + ENTER + ESC
                       // reszta ekranu = lewy przycisk myszy (wybieranie pozycji w menu gry)
@@ -900,6 +956,36 @@ jobs:
                   }
               }
 
+              // szybki zapis / szybkie wczytanie (F5 / F9, w launcherze wiazane do "savegame quicksave" / "loadgame quicksave")
+              private void addQuickButtons(ArrayList<Btn> list) {
+                  float d = dp;
+                  list.add(mk("QSAVE", KeyEvent.KEYCODE_F5, sw - 125 * d, 48 * d, 28));
+                  list.add(mk("QLOAD", KeyEvent.KEYCODE_F9, sw - 200 * d, 48 * d, 28));
+              }
+
+              public void setViewport(float l, float t, float w, float h) {
+                  vpl = l;
+                  vpt = t;
+                  vpw = w;
+                  vph = h;
+              }
+
+              private float vpL() {
+                  return vpw > 0 ? vpl : 0;
+              }
+
+              private float vpT() {
+                  return vph > 0 ? vpt : 0;
+              }
+
+              private float vpW() {
+                  return vpw > 0 ? vpw : sw;
+              }
+
+              private float vpH() {
+                  return vph > 0 ? vph : sh;
+              }
+
               private void loadLayout(boolean game) {
                   ArrayList<Btn> list = game ? gameBtns : menuBtns;
                   list.clear();
@@ -911,7 +997,8 @@ jobs:
 
                   boolean ok = false;
                   String s = null;
-                  if (prefs.getInt("pad_ver", 0) == LAYOUT_VER) {
+                  int ver = prefs.getInt("pad_ver", 0);
+                  if (ver >= 1 && ver <= LAYOUT_VER) {
                       s = prefs.getString(game ? "pad_game" : "pad_menu", null);
                   }
 
@@ -943,6 +1030,10 @@ jobs:
                               // zostaje pozycja domyslna
                           }
                       }
+                  }
+                  if (game && ok && ver < 2) {
+                      addQuickButtons(list);
+                      saveLayout(true);
                   }
               }
 
@@ -1137,7 +1228,8 @@ jobs:
                   menuPtr = id;
                   SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, -800f, -600f, true);
                   SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE,
-                      Math.round(x * 640f / sw), Math.round(y * 480f / sh), true);
+                      Math.round(clamp(x - vpL(), 0, vpW()) * 640f / vpW()),
+                      Math.round(clamp(y - vpT(), 0, vpH()) * 480f / vpH()), true);
                   menuLastX = x;
                   menuLastY = y;
                   menuAccX = 0;
@@ -1146,8 +1238,8 @@ jobs:
               }
 
               private void menuMove(float x, float y) {
-                  menuAccX += (x - menuLastX) * 640f / sw;
-                  menuAccY += (y - menuLastY) * 480f / sh;
+                  menuAccX += (x - menuLastX) * 640f / vpW();
+                  menuAccY += (y - menuLastY) * 480f / vpH();
                   menuLastX = x;
                   menuLastY = y;
                   int ix = (int) menuAccX;
@@ -1498,6 +1590,13 @@ jobs:
           import android.os.Bundle;
           import android.provider.DocumentsContract;
           import android.text.InputType;
+          import android.text.InputFilter;
+          import android.app.Dialog;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.AdapterView;
           import android.widget.ArrayAdapter;
           import android.widget.Button;
           import android.widget.CheckBox;
@@ -1516,16 +1615,15 @@ jobs:
           import java.io.OutputStream;
 
           public class LauncherActivity extends Activity {
-              // Android/SDL zawsze pracuje w natywnej rozdzielczosci powierzchni ekranu.
-              // Nie ustawiamy r_customwidth/r_customheight, bo zmieniaja tryb okna SDL i
-              // moga powodowac przyciecie lub przesuniecie obrazu oraz nakladki dotykowej.
-              static final String[] RES = { "Natywna (ekran telefonu)" };
+              // Skalowanie obrazu: silnik dostaje r_mode -1 + r_customwidth/height = wybrana rozdzielczosc, a GameActivity
+              // ustawia powierzchni SDL staly rozmiar o tych samych wymiarach (Android skaluje ja sprzetowo na caly ekran).
+              // Obie wartosci MUSZA byc identyczne - inaczej obraz laduje w rogu (viewport != powierzchnia).
               SharedPreferences sp;
               boolean pl;
               Spinner spMode, spRes, spGfx;
-              EditText etFov, etArgs;
-              CheckBox cbTouch, cbNative;
-              LinearLayout box;
+              EditText etFov, etArgs, etName, etW, etH;
+              CheckBox cbTouch, cbNative, cbKeepAr;
+              LinearLayout box, customRow;
               TextView status;
               volatile int copiedCount = 0;
 
@@ -1563,8 +1661,38 @@ jobs:
 
                   label(t("Tryb gry", "Game mode"));
                   spMode = spin(new String[] { t("Jeden gracz (SP)", "Singleplayer (SP)"), "Multiplayer (MP)" }, "mode");
-                  label(t("Rozdzielczość", "Resolution"));
-                  spRes = spin(RES, "res");
+                  label(t("Nick gracza (multiplayer)", "Player name (multiplayer)"));
+                  etName = edit(t("np. Szeregowy", "e.g. Private"), "pname", false);
+                  etName.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
+                  label(t("Rozdzielczość (skalowanie obrazu)", "Resolution (image scaling)"));
+                  spRes = spin(resItems(), "res");
+                  customRow = new LinearLayout(this);
+                  customRow.setOrientation(LinearLayout.HORIZONTAL);
+                  TextView wl = new TextView(this);
+                  wl.setText("W: ");
+                  etW = new EditText(this);
+                  etW.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  etW.setMinEms(4);
+                  etW.setText(sp.getString("resW", "800"));
+                  TextView hl = new TextView(this);
+                  hl.setText("     H: ");
+                  etH = new EditText(this);
+                  etH.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  etH.setMinEms(4);
+                  etH.setText(sp.getString("resH", "600"));
+                  customRow.addView(wl);
+                  customRow.addView(etW);
+                  customRow.addView(hl);
+                  customRow.addView(etH);
+                  box.addView(customRow);
+                  cbKeepAr = check(t("Zachowaj proporcje (czarne pasy przy własnej rozdzielczości)", "Keep aspect ratio (black bars with custom resolutions)"), "keepAr", true);
+                  spRes.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          customRow.setVisibility(pos == 4 ? View.VISIBLE : View.GONE);
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> p) { }
+                  });
+                  customRow.setVisibility(spRes.getSelectedItemPosition() == 4 ? View.VISIBLE : View.GONE);
                   label(t("Jakość grafiki", "Graphics quality"));
                   spGfx = spin(new String[] { t("Niska", "Low"), t("Średnia", "Medium"), t("Wysoka", "High") }, "gfx");
                   label("FOV");
@@ -1573,6 +1701,11 @@ jobs:
                   cbNative = check(t("MP: natywne moduły gry (szybciej, nie na serwerach pure)", "MP: native game modules (faster, not for pure servers)"), "native", false);
                   label(t("Dodatkowe argumenty (np. +map mp_base)", "Extra arguments (e.g. +map mp_base)"));
                   etArgs = edit("", "args", false);
+
+                  Button cfgBtn = new Button(this);
+                  cfgBtn.setText(t("Edytor cfg (wolfconfig, autoexec…)", "Config editor (wolfconfig, autoexec…)"));
+                  cfgBtn.setOnClickListener(v -> cfgMenu());
+                  box.addView(cfgBtn);
 
                   Button go = new Button(this);
                   go.setText(t("START", "START")); go.setTextSize(20);
@@ -1585,8 +1718,8 @@ jobs:
                   box.addView(lg);
 
                   TextView hint = new TextView(this);
-                  hint.setText(t("Rozdzielczość ekranu pozostaje natywna dla telefonu. Niższa jakość grafiki zmniejsza obciążenie bez zmiany rozmiaru powierzchni SDL. W grze: pasek u góry – GRA/MENU, KLAWIATURA, OPCJE, UKŁAD.",
-                                 "Display stays at the phone native resolution. Lower graphics quality reduces load without changing the SDL surface size. In game: top bar – PLAY/MENU, KEYBOARD, OPTIONS, LAYOUT."));
+                  hint.setText(t("Obraz jest renderowany w wybranej rozdzielczości i skalowany na cały ekran (niższa = więcej FPS). Zmiany w wolfconfig*.cfg są nadpisywane przy wyjściu z gry – trwałe ustawienia wpisuj do autoexec.cfg. W grze: pasek u góry – GRA/MENU, KLAWIATURA, OPCJE, UKŁAD.",
+                                 "The image is rendered at the chosen resolution and scaled to the full screen (lower = more FPS). Edits to wolfconfig*.cfg are overwritten when you quit the game – put permanent settings into autoexec.cfg. In game: top bar – PLAY/MENU, KEYBOARD, OPTIONS, LAYOUT."));
                   hint.setPadding(0, 30, 0, 0);
                   box.addView(hint);
               }
@@ -1617,11 +1750,12 @@ jobs:
               }
 
               void start() {
-                  sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", 0)
+                  sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", spRes.getSelectedItemPosition()).putString("resW", etW.getText().toString()).putString("resH", etH.getText().toString()).putBoolean("keepAr", cbKeepAr.isChecked()).putString("pname", etName.getText().toString())
                       .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
                       .putString("args", etArgs.getText().toString())
                       .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
                   boolean mp = spMode.getSelectedItemPosition() == 1;
+                  final int[] rs = resolve();
                   File home = getFilesDir(), base = base();
                   new File(base, "main").mkdirs();
                   copyAssets("gamelibs/" + (mp ? "mp" : "sp"), new File(home, "main"));
@@ -1631,21 +1765,173 @@ jobs:
                   int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
                   a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
                   a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 0 +set logfile 2");
-                  // Zachowaj natywny rozmiar powierzchni Android/SDL.
-                  // Rozdzielczosc renderowania nie jest tym samym co rozdzielczosc okna;
-                  // iortcw nie udostepnia tu bezpiecznego, niezaleznego render-scale.
-                  a.append(" +set r_mode -2 +set r_fullscreen 1");
+                  // Skalowanie obrazu: 0x0 = natywna rozdzielczosc ekranu, inaczej tryb wlasny + stala powierzchnia (GameActivity)
+                  if (rs[0] > 0) {
+                      a.append(" +set r_mode -1 +set r_customwidth ").append(rs[0]).append(" +set r_customheight ").append(rs[1])
+                          .append(" +set r_customaspect 1 +set r_fullscreen 1");
+                  } else {
+                      a.append(" +set r_mode -2 +set r_fullscreen 1");
+                  }
+                  // szybki zapis/wczytanie (przyciski QSAVE/QLOAD na ekranie wysylaja F5/F9)
+                  if (!mp) a.append(" +bind F5 \"savegame quicksave\" +bind F9 \"loadgame quicksave\"");
                   int g = spGfx.getSelectedItemPosition();
                   if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
                   else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
                   else a.append(" +set r_picmip 0 +set r_subdivisions 4");
                   String fov = etFov.getText().toString().trim();
                   if (!fov.isEmpty()) a.append(" +set cg_fov ").append(fov);
+                  String nm = etName.getText().toString().replace("\"", "").replace(";", "").replace("\\", "").replace("\n", " ").trim();
+                  if (!nm.isEmpty()) a.append(" +set name \"").append(nm).append("\"");
                   a.append(" ").append(etArgs.getText().toString());
 
                   Intent i = new Intent(this, GameActivity.class);
                   i.putExtra("mp", mp); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
+                  i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
                   startActivity(i);
+              }
+
+              // ---------- rozdzielczosc ----------
+              int[] screenPx() {
+                  android.graphics.Point p = new android.graphics.Point();
+                  getWindowManager().getDefaultDisplay().getRealSize(p);
+                  return new int[] { Math.max(p.x, p.y), Math.min(p.x, p.y) };
+              }
+
+              String[] resItems() {
+                  int[] s = screenPx();
+                  String sc = t("Ekran", "Screen");
+                  return new String[] {
+                      sc + " (100%)  " + s[0] + "x" + s[1],
+                      sc + " / 2 (50%)  " + ev(s[0] / 2f) + "x" + ev(s[1] / 2f),
+                      sc + " / 3 (33%)  " + ev(s[0] / 3f) + "x" + ev(s[1] / 3f),
+                      "640 x 480",
+                      t("Własna", "Custom")
+                  };
+              }
+
+              int ev(float v) { return Math.max(64, ((int) v / 2) * 2); }
+
+              // {szerokosc, wysokosc}; {0,0} = natywna rozdzielczosc ekranu
+              int[] resolve() {
+                  int[] s = screenPx();
+                  switch (spRes.getSelectedItemPosition()) {
+                      case 1: return new int[] { ev(s[0] / 2f), ev(s[1] / 2f) };
+                      case 2: return new int[] { ev(s[0] / 3f), ev(s[1] / 3f) };
+                      case 3: return new int[] { 640, 480 };
+                      case 4: {
+                          int w = 800, h = 600;
+                          try { w = Integer.parseInt(etW.getText().toString().trim()); } catch (Exception e) { }
+                          try { h = Integer.parseInt(etH.getText().toString().trim()); } catch (Exception e) { }
+                          return new int[] { Math.max(160, Math.min(4096, w)), Math.max(120, Math.min(4096, h)) };
+                      }
+                      default: return new int[] { 0, 0 };
+                  }
+              }
+
+              // ---------- edytor cfg ----------
+              void cfgMenu() {
+                  final java.util.ArrayList<File> files = new java.util.ArrayList<>();
+                  File[] dirs = { new File(getFilesDir(), "main"), new File(base(), "main") };
+                  for (File dd : dirs) {
+                      File[] fl = dd.listFiles((x, n) -> n.toLowerCase().endsWith(".cfg"));
+                      if (fl == null) continue;
+                      java.util.Arrays.sort(fl);
+                      for (File f : fl) files.add(f);
+                  }
+                  final File auto = new File(new File(getFilesDir(), "main"), "autoexec.cfg");
+                  final java.util.ArrayList<String> names = new java.util.ArrayList<>();
+                  String root = getFilesDir().getAbsolutePath() + "/";
+                  boolean hasAuto = false;
+                  for (File f : files) {
+                      names.add(f.getAbsolutePath().replace(root, ""));
+                      if (f.getAbsolutePath().equals(auto.getAbsolutePath())) hasAuto = true;
+                  }
+                  final boolean addAuto = !hasAuto;
+                  if (addAuto) names.add("+ autoexec.cfg (" + t("nowy", "new") + ")");
+                  names.add("+ " + t("Nowy plik cfg…", "New cfg file…"));
+                  new AlertDialog.Builder(this).setTitle(t("Edytor cfg", "Config editor"))
+                      .setItems(names.toArray(new String[0]), (dl, which) -> {
+                          if (which < files.size()) cfgEdit(files.get(which));
+                          else if (addAuto && which == files.size()) cfgEdit(auto);
+                          else cfgNew();
+                      })
+                      .setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
+              void cfgNew() {
+                  final EditText e = new EditText(this);
+                  e.setHint("moje.cfg");
+                  new AlertDialog.Builder(this).setTitle(t("Nazwa pliku", "File name")).setView(e)
+                      .setPositiveButton("OK", (dl, w) -> {
+                          String n = e.getText().toString().trim().replaceAll("[^A-Za-z0-9_.-]", "");
+                          if (n.isEmpty()) return;
+                          if (!n.toLowerCase().endsWith(".cfg")) n += ".cfg";
+                          cfgEdit(new File(new File(getFilesDir(), "main"), n));
+                      })
+                      .setNegativeButton(t("Anuluj", "Cancel"), null).show();
+              }
+
+              void cfgEdit(final File f) {
+                  String txt = "";
+                  try {
+                      if (f.exists()) {
+                          java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                          try (InputStream in = new java.io.FileInputStream(f)) { copy(in, bo); }
+                          txt = bo.toString("UTF-8");
+                      } else if (f.getName().equals("autoexec.cfg")) {
+                          txt = t("// autoexec.cfg - wykonywany przy każdym starcie, po wolfconfig (tu ustawienia, które mają zostać)\n",
+                                  "// autoexec.cfg - runs on every start, after wolfconfig (put settings that must stick here)\n");
+                      }
+                  } catch (Exception ex) {
+                      Toast.makeText(this, "err: " + ex, Toast.LENGTH_LONG).show();
+                  }
+
+                  final Dialog dlg = new Dialog(this, android.R.style.Theme_DeviceDefault);
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(24, 24, 24, 24);
+
+                  TextView ttl = new TextView(this);
+                  ttl.setText(f.getAbsolutePath());
+                  ttl.setTextSize(11);
+                  col.addView(ttl);
+
+                  final EditText e = new EditText(this);
+                  e.setText(txt);
+                  e.setTypeface(android.graphics.Typeface.MONOSPACE);
+                  e.setTextSize(12);
+                  e.setGravity(Gravity.TOP | Gravity.START);
+                  e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  col.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  Button cancel = new Button(this);
+                  cancel.setText(t("Anuluj", "Cancel"));
+                  cancel.setOnClickListener(v -> dlg.dismiss());
+                  Button save = new Button(this);
+                  save.setText(t("Zapisz", "Save"));
+                  save.setOnClickListener(v -> {
+                      try {
+                          File par = f.getParentFile();
+                          if (par != null) par.mkdirs();
+                          try (OutputStream os = new FileOutputStream(f)) {
+                              os.write(e.getText().toString().getBytes("UTF-8"));
+                          }
+                          Toast.makeText(this, t("Zapisano: ", "Saved: ") + f.getName(), Toast.LENGTH_SHORT).show();
+                          dlg.dismiss();
+                      } catch (Exception ex) {
+                          Toast.makeText(this, "err: " + ex, Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  row.addView(cancel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(save, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  col.addView(row);
+
+                  dlg.setContentView(col);
+                  dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  dlg.show();
+                  dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
               }
 
               void copyAssets(String dir, File out) {
