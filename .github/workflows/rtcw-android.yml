@@ -97,6 +97,19 @@ jobs:
             nm -D "$GITHUB_WORKSPACE/native/libGL.so" | grep -q " T $SYM\$" || { echo "::error::libGL.so nie eksportuje $SYM"; exit 1; }
           done
 
+      - name: Build libcurl (pobieranie map z serwerow)
+        run: |
+          set -e
+          git clone --depth 1 --branch curl-8_10_1 https://github.com/curl/curl.git "$GITHUB_WORKSPACE/curl"
+          cmake -S "$GITHUB_WORKSPACE/curl" -B "$GITHUB_WORKSPACE/curl/build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DHTTP_ONLY=ON \
+            -DCURL_ENABLE_SSL=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_ZLIB=OFF -DUSE_LIBIDN2=OFF
+          cmake --build "$GITHUB_WORKSPACE/curl/build"
+          mkdir -p "$GITHUB_WORKSPACE/native"
+          cp "$GITHUB_WORKSPACE/curl/build/lib/libcurl.so" "$GITHUB_WORKSPACE/native/libcurl.so"
+
       - name: Build iortcw engines (SP + MP)
         run: |
           set -e
@@ -243,7 +256,7 @@ jobs:
             make -k -j"$(nproc)" PLATFORM=linux ARCH=arm64 CC="$CCX" CXX="$CXXX" \
               OPTIMIZE="-O3 -ffast-math -mtune=cortex-a55" OPTIMIZEVM="-O3 -mtune=cortex-a55" \
               BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 \
-              USE_OPENAL=0 USE_CURL=0 USE_CODEC_VORBIS=0 USE_VOIP=0 USE_MUMBLE=0 USE_FREETYPE=0 \
+              USE_OPENAL=0 USE_CURL=1 USE_CURL_DLOPEN=0 CURL_CFLAGS="-I$GITHUB_WORKSPACE/curl/include" CURL_LIBS="-L$OUT -lcurl" USE_CODEC_VORBIS=0 USE_VOIP=0 USE_MUMBLE=0 USE_FREETYPE=0 \
               USE_INTERNAL_LIBS=1 USE_LOCAL_HEADERS=0 USE_RENDERER_DLOPEN=0 \
               SDL_CFLAGS="-I$SDL/include" SDL_LIBS="-L$SDLLIBS -lSDL2" \
               2>&1 | tee "$GITHUB_WORKSPACE/make-$D.log"
@@ -262,7 +275,7 @@ jobs:
             "$TC/aarch64-linux-android24-clang" -fPIC -c "$GITHUB_WORKSPACE/catcher.c" -o "$OUT/catcher.o"
             set +e
             "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS "$OUT/logshim.o" "$OUT/catcher.o" \
-              -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
+              -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -lcurl -llog -ldl -lm -landroid \
               -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
             LINKRC=${PIPESTATUS[0]}
             set -e
@@ -295,7 +308,7 @@ jobs:
           JL="$P/app/src/main/jniLibs/arm64-v8a"
           cp "$GITHUB_WORKSPACE"/SDL/out/libs/arm64-v8a/libSDL2.so "$JL/"
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JL/"
-          cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$JL/"
+          cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$GITHUB_WORKSPACE"/native/libcurl.so "$JL/"
           cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$P/app/src/main/assets/gamelibs/"
 
           cat > "$P/settings.gradle" <<'EOF'
@@ -3511,7 +3524,7 @@ jobs:
                   a.append("+set fs_basepath ").append(base).append(" +set fs_homepath ").append(home);
                   int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
                   a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
-                  a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 0 +set logfile 2");
+                  a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 1 +set logfile 2");
                   // Skalowanie obrazu: 0x0 = natywna rozdzielczosc ekranu, inaczej tryb wlasny + stala powierzchnia (GameActivity)
                   if (rs[0] > 0) {
                       a.append(" +set r_mode -1 +set r_customwidth ").append(rs[0]).append(" +set r_customheight ").append(rs[1])
