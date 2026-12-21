@@ -342,7 +342,6 @@ jobs:
           build_engine COOP wolfcoop
           # dane moda co-op (skrypty, menu)
           (cd COOP/media/sp_pak_coop1 && zip -qr "$GITHUB_WORKSPACE/gamelibs/coop/sp_pak_coop1.pk3" .)
-          (cd COOP/main && zip -qr "$GITHUB_WORKSPACE/gamelibs/coop/sp_pak_coop1.pk3" ui)
           cp COOP/media/sp_pak4.pk3 "$GITHUB_WORKSPACE/gamelibs/coop/"
           grep -rn "ARCH_STRING" --include=*.c SP/code/sys MP/code/sys 2>/dev/null | head -5 || true
 
