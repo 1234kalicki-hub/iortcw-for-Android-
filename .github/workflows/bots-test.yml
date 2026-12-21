@@ -1,0 +1,57 @@
+name: RTCW boty - test bibliotek ARM64
+on: workflow_dispatch
+
+jobs:
+  bots:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - name: Zrodla
+        run: |
+          set -e
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          git clone --depth 1 https://github.com/S4NDM4NN/s4ndmod26.git mod26
+          curl -fL https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.bz2 | tar xj
+
+      - name: Boost dla Androida
+        run: |
+          set -e
+          TC="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "using clang : android : $TC/aarch64-linux-android24-clang++ : <archiver>$TC/llvm-ar <ranlib>$TC/llvm-ranlib ;" > "$HOME/user-config.jam"
+          cd boost_1_83_0
+          ./bootstrap.sh
+          ./b2 -j"$(nproc)" toolset=clang-android target-os=android link=static variant=release cxxflags=-fPIC \
+            --with-system --with-filesystem --with-regex --with-date_time --prefix="$GITHUB_WORKSPACE/boost" install
+
+      - name: Omni-bot
+        run: |
+          set -e
+          cmake -S mod26/omnibot -B ob -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DOMNIBOT_ET=OFF -DOMNIBOT_RTCW=ON -DOMNIBOT_STATIC_BOOST=ON \
+            -DBoost_DIR="$GITHUB_WORKSPACE/boost/lib/cmake/Boost-1.83.0" -DCMAKE_FIND_ROOT_PATH="$GITHUB_WORKSPACE/boost"
+          cmake --build ob 2>&1 | tee omnibot.log
+
+      - name: Moduly gry (qagame, cgame, ui)
+        if: always()
+        run: |
+          set -o pipefail
+          cd mod26/mod/src
+          "$GITHUB_WORKSPACE/boost_1_83_0/b2" -j"$(nproc)" toolset=clang-android target-os=android variant=release cflags=-fPIC cxxflags=-fPIC 2>&1 | tee "$GITHUB_WORKSPACE/mod.log"
+
+      - name: Wynik i logi
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boty-arm64
+          path: |
+            omnibot.log
+            mod.log
+            ob/**/*.so
+            mod26/mod/src/build/**/*.so
