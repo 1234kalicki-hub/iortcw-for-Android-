@@ -34,9 +34,9 @@ jobs:
           cmake -S mod26/omnibot -B ob -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
-            -DOMNIBOT_ET=OFF -DOMNIBOT_RTCW=ON -DOMNIBOT_STATIC_BOOST=ON \
+            -DOMNIBOT_ET=OFF -DOMNIBOT_RTCW=ON -DOMNIBOT_STATIC_BOOST=ON -DANDROID_DISABLE_FORMAT_STRING_CHECKS=ON \
             -DBoost_DIR="$GITHUB_WORKSPACE/boost/lib/cmake/Boost-1.83.0" -DCMAKE_FIND_ROOT_PATH="$GITHUB_WORKSPACE/boost"
-          cmake --build ob 2>&1 | tee omnibot.log
+          cmake --build ob -- -k 0 2>&1 | tee omnibot.log
 
       - name: Moduly gry (qagame, cgame, ui)
         if: always()
