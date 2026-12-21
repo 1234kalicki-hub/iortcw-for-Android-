@@ -82,7 +82,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-mtune=cortex-a55 \
             -DNOX11=ON -DGBM=OFF -DDEFAULT_ES=2 -DUSE_ANDROID_LOG=ON -DSTATICLIB=OFF \
             -DNOEGL=ON -DNO_INIT_CONSTRUCTOR=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -145,8 +145,8 @@ jobs:
               '\t\tSDL_SetWindowIcon( SDL_window, icon );\n'
               '#ifdef USE_GL4ES\n'
               '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES );\n'
-              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MAJOR_VERSION, 2 );\n'
-              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MINOR_VERSION, 0 );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MAJOR_VERSION, ( getenv("LIBGL_ES") && !strcmp( getenv("LIBGL_ES"), "1" ) ) ? 1 : 2 );\n'
+              '\t\tSDL_GL_SetAttribute( SDL_GL_CONTEXT_MINOR_VERSION, ( getenv("LIBGL_ES") && !strcmp( getenv("LIBGL_ES"), "1" ) ) ? 1 : 0 );\n'
               '#endif\n')
           # inicjalizacja gl4es zaraz po utworzeniu kontekstu
           rep('\t\t\tif ( !GLimp_GetProcAddresses( fixedFunction ) )\n',
@@ -241,6 +241,7 @@ jobs:
             rm -rf build
             set +e
             make -k -j"$(nproc)" PLATFORM=linux ARCH=arm64 CC="$CCX" CXX="$CXXX" \
+              OPTIMIZE="-O3 -ffast-math -mtune=cortex-a55" OPTIMIZEVM="-O3 -mtune=cortex-a55" \
               BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 \
               USE_OPENAL=0 USE_CURL=0 USE_CODEC_VORBIS=0 USE_VOIP=0 USE_MUMBLE=0 USE_FREETYPE=0 \
               USE_INTERNAL_LIBS=1 USE_LOCAL_HEADERS=0 USE_RENDERER_DLOPEN=0 \
@@ -505,6 +506,17 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
+                  // gl4es czyta te zmienne przy inicjalizacji, wiec ustawiamy je przed zaladowaniem bibliotek
+                  try {
+                      android.system.Os.setenv("LIBGL_ES", String.valueOf(getIntent().getIntExtra("gles", 2)), true);
+                      if (getIntent().getBooleanExtra("glFast", false)) {
+                          android.system.Os.setenv("LIBGL_BATCH", "1", true);
+                          android.system.Os.setenv("LIBGL_USEVBO", "3", true);   // tryb pod silniki idTech3 (tylko GLES2)
+                          android.system.Os.setenv("LIBGL_NOERROR", "1", true);
+                      }
+                  } catch (android.system.ErrnoException e) {
+                      android.util.Log.w("RTCW", "setenv: " + e);
+                  }
                   super.onCreate(b);
                   hideSystemUi();
                   pl = getSharedPreferences("launcher", MODE_PRIVATE).getString("lang", "pl").equals("pl");
@@ -2678,9 +2690,9 @@ jobs:
               // Obie wartosci MUSZA byc identyczne - inaczej obraz laduje w rogu (viewport != powierzchnia).
               SharedPreferences sp;
               boolean pl;
-              Spinner spMode, spRes, spGfx, spTheme;
+              Spinner spMode, spRes, spGfx, spTheme, spGl;
               EditText etFov, etArgs, etName, etW, etH;
-              CheckBox cbTouch, cbNative, cbKeepAr, cbHaptic;
+              CheckBox cbTouch, cbNative, cbKeepAr, cbHaptic, cbGlFast;
               SeekBar sbLook, sbGyro;
               SharedPreferences tp;   // osobne preferencje dotyku dla SP i MP
               LinearLayout box, customRow;
@@ -2845,6 +2857,13 @@ jobs:
                       t("Zrównoważony — średni detal / limit 45 FPS", "Balanced — medium detail / 45 FPS cap"),
                       t("Jakość — wysoki detal / limit 60 FPS", "Quality — high detail / 60 FPS cap")
                   }, "gfx");
+                  label(t("Renderer (gl4es)", "Renderer (gl4es)"));
+                  spGl = spin(new String[] {
+                      t("OpenGL ES 2.0 — domyślny", "OpenGL ES 2.0 — default"),
+                      t("OpenGL ES 1.1 — eksperymentalny", "OpenGL ES 1.1 — experimental")
+                  }, "gl");
+                  cbGlFast = check(t("Turbo gl4es: łączenie rysowań + VBO (wyłącz przy błędach grafiki)",
+                                     "gl4es turbo: draw batching + VBO (turn off if graphics glitch)"), "glFast", false);
                   label("FOV");
                   etFov = edit("90", "fov", true);
 
@@ -2905,8 +2924,8 @@ jobs:
                   box.addView(lg);
 
                   TextView hint = new TextView(this);
-                  hint.setText(t("640 × 480 oznacza niski bufor renderowania rozciągany sprzętowo na cały ekran. Profile wydajności zmieniają detale i limit FPS; nie przełączają backendu OpenGL. Odznacz „Zachowaj proporcje”, aby nie dodawać czarnych pasów. Trwałe ustawienia wpisuj do autoexec.cfg.",
-                                 "640 × 480 uses a low-resolution render buffer scaled by Android to fill the screen. Performance profiles change detail and the FPS cap; they do not switch the OpenGL backend. Leave “Keep image aspect ratio” unchecked to avoid black bars. Put permanent settings in autoexec.cfg."));
+                  hint.setText(t("640 × 480 oznacza niski bufor renderowania rozciągany sprzętowo na cały ekran. Profile wydajności zmieniają detale i limit FPS; nie przełączają renderera (wybierasz go osobno). Odznacz „Zachowaj proporcje”, aby nie dodawać czarnych pasów. Trwałe ustawienia wpisuj do autoexec.cfg.",
+                                 "640 × 480 uses a low-resolution render buffer scaled by Android to fill the screen. Performance profiles change detail and the FPS cap; they do not switch the renderer (choose it separately). Leave “Keep image aspect ratio” unchecked to avoid black bars. Put permanent settings in autoexec.cfg."));
                   hint.setTextSize(11);
                   hint.setTextColor(Color.rgb(144, 158, 168));
                   hint.setPadding(dp(3), dp(18), dp(3), dp(8));
@@ -3477,7 +3496,8 @@ jobs:
                   sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", spRes.getSelectedItemPosition()).putString("resW", etW.getText().toString()).putString("resH", etH.getText().toString()).putBoolean("keepAr", cbKeepAr.isChecked()).putString("pname", etName.getText().toString())
                       .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
                       .putString("args", etArgs.getText().toString())
-                      .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
+                      .putInt("gl", spGl.getSelectedItemPosition()).putBoolean("glFast", cbGlFast.isChecked())
+                  .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
                   tp.edit().putBoolean("haptic", cbHaptic.isChecked()).apply();
                   tp.edit().putFloat("mouse_sens", 1.0f + sbLook.getProgress() * 0.5f)
                       .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
@@ -3516,7 +3536,8 @@ jobs:
 
                   Intent i = new Intent(this, GameActivity.class);
                   i.putExtra("mp", mp); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
-                  i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
+                  i.putExtra("gles", spGl.getSelectedItemPosition() == 1 ? 1 : 2); i.putExtra("glFast", cbGlFast.isChecked());
+              i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
                   startActivity(i);
               }
 
