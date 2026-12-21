@@ -4,15 +4,16 @@ name: rtcw-android
 #  - silnik z Makefile repo (cross-compile NDK), SDL2 2.30.x, OpenGL przez gl4es
 #  - launcher (PL/EN, SP/MP, nick gracza, skalowanie obrazu (100%/50%/33%/640x480/wlasna) na pelny ekran; czarne pasy opcjonalnie,
 #    jakosc grafiki, FOV, edytor cfg, import pk3, argumenty)
-#  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
+#  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu caly ekran = touchpad, klik przyciskiem OK),
 #    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
 #  - zyroskop (wl./wyl. przyciskiem na pasku lub na ekranie, czulosc + odwracanie osi w OPCJACH),
 #    tryb przelacznika per przycisk, plywajacy joystick, auto-bieg, wibracja, skalowanie przyciskow
 #  - klawisz UZYJ/AKTYWUJ = F; bindy (+activate, +zoom, +leanright) i czulosc myszy ida przez plik rtcw_android.cfg
 #    (+exec) - silnik tnie linie polecen na kazdym '+', takze w cudzyslowie, wiec bind "+activate" w argumentach nie dzialal
 #  - nowe ikony przyciskow ekranowych (rysowane wektorowo), launcher w stylu RTCW (metal, mosiadz, krew)
-#  - MENU: automatyczne przelaczanie MENU/GRA (silnik zglasza Key_GetCatcher przez JNI), tryb touchpada (kursor + tap = klik,
-#    przytrzymanie = prawy przycisk, tap-i-przeciagnij = przeciaganie suwakow), dwa palce = przewijanie list (kolko myszy)
+#  - MENU: automatyczne przelaczanie MENU/GRA (silnik zglasza Key_GetCatcher przez JNI); w menu CALY EKRAN dziala jak touchpad
+#    (przesuwanie palca = ruch kursora, dotkniecie NIE klika), klik = przycisk OK przypisany do OGNIA (lewy przycisk myszy),
+#    OK przytrzymany jednym palcem + kursor drugim = przeciaganie suwakow, dwa palce = przewijanie list, BACK = ESC
 #  - czulosc MYSZY (cvar sensitivity silnika) w launcherze zamiast osobnej czulosci dotyku
 #  - 4 zapisywane motywy launchera: Castle, Field Ops, Steel i Classic
 #  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
@@ -429,7 +430,7 @@ jobs:
               }
 
               private TouchPad pad;
-              private Button toggle, gyroBtn, kbBtn, padBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+              private Button toggle, gyroBtn, kbBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
 
               // Silnik zglasza stan klawiszy (menu / konsola / czat / gra) przez JNI - dzieki temu nakladka sama
               // przelacza sie miedzy MENU a GRA. Wartosc -1 = silnik jeszcze nie wystartowal.
@@ -738,15 +739,6 @@ jobs:
                   kbBtn = makeBarButton(t("KLAWIATURA", "KEYBOARD"), v ->
                       SDLActivity.showTextInput(0, 0, 100, 100));
 
-                  padBtn = makeBarButton("", v -> {
-                      pad.setMenuPad(!pad.isMenuPad());
-                      updatePadBtn();
-                      if (pad.isMenuPad()) {
-                          Toast.makeText(this, t("Touchpad: przesuwaj palcem = kursor, tap = klik, przytrzymaj = prawy przycisk, tap i przeciągnij = przeciąganie, dwa palce = przewijanie",
-                              "Touchpad: drag = cursor, tap = click, hold = right click, tap then drag = drag, two fingers = scroll"), Toast.LENGTH_LONG).show();
-                      }
-                  });
-
                   optBtn = makeBarButton(t("OPCJE", "OPTIONS"), v -> showOptions());
 
                   editBtn = makeBarButton(t("UKŁAD", "LAYOUT"), v -> {
@@ -772,7 +764,6 @@ jobs:
                   bar.addView(toggle);
                   bar.addView(gyroBtn);
                   bar.addView(kbBtn);
-                  bar.addView(padBtn);
                   bar.addView(optBtn);
                   bar.addView(editBtn);
                   bar.addView(addBtn);
@@ -789,11 +780,6 @@ jobs:
                   addContentView(overlay, new ViewGroup.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT,
                       ViewGroup.LayoutParams.MATCH_PARENT));
-              }
-
-              private void updatePadBtn() {
-                  if (padBtn == null || pad == null) return;
-                  padBtn.setText(t("KURSOR: ", "CURSOR: ") + (pad.isMenuPad() ? "PAD" : "TAP"));
               }
 
               private void updateGyroBtn() {
@@ -822,8 +808,6 @@ jobs:
                   setVisible(gyroBtn, s == S_GAME);
                   updateGyroBtn();
                   setVisible(kbBtn, s == S_MENU);
-                  setVisible(padBtn, s == S_MENU);
-                  updatePadBtn();
                   setVisible(optBtn, s == S_MENU);
                   setVisible(editBtn, s == S_MENU);
                   setVisible(addBtn, s == S_EDIT);
@@ -878,7 +862,7 @@ jobs:
                       t("Wibracja przy dotyku: ", "Haptic feedback: ") + onoff(pad.isHaptic()),
                       t("Wolniejsze rozglądanie przy celowaniu: ", "Slower look while aiming: ") + onoff(pad.isAdsSlow()),
                       t("Auto-przełączanie MENU/GRA: ", "Auto MENU/PLAY switch: ") + onoff(pad.isAutoMode()),
-                      t("Menu: tryb touchpada (kursor): ", "Menu: touchpad (cursor) mode: ") + onoff(pad.isMenuPad())
+                      t("Prędkość kursora w menu", "Menu cursor speed")
                   };
                   new AlertDialog.Builder(this).setItems(items, (d, w) -> {
                       switch (w) {
@@ -931,9 +915,8 @@ jobs:
                               showOptions();
                               break;
                           default:
-                              pad.setMenuPad(!pad.isMenuPad());
-                              updatePadBtn();
-                              showOptions();
+                              seek(items[12], 25, Math.round((pad.getMenuGain() - 0.5f) * 10f),
+                                  v -> pad.setMenuGain(0.5f + v / 10f));
                               break;
                       }
                   }).show();
@@ -1010,7 +993,7 @@ jobs:
           /**
            * Nakladka dotykowa (uklad jak w Quake2 android.yml):
            *  - tryb GRA:  joystick (WASD), przyciski, rozgladanie przesuwaniem palca po prawej stronie ekranu
-           *  - tryb MENU: strzalki + ENTER + ESC, a dotkniecie gdziekolwiek = klikniecie myszka w menu gry
+           *  - tryb MENU:  caly ekran = touchpad (kursor); klik = przycisk OK (OGIEN = lewy przycisk myszy), BACK = ESC; dotkniecie NIE klika
            *  - tryb EDYCJI: przeciaganie, rozmiar, zmiana klawisza, dodawanie i usuwanie przyciskow
            */
           public class TouchPad extends View implements SensorEventListener {
@@ -1031,6 +1014,7 @@ jobs:
               private static final float GYRO_COUNTS_PER_DEG = 9.1f;  // ~1:1 przy domyslnym sensitivity 5 i m_yaw 0.022
 
               private static final int LAYOUT_VER = 6;
+              private static final int MENU_VER = 7;   // uklad menu: touchpad + OK = OGIEN (osobny numer wersji niz uklad gry)
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -1107,25 +1091,14 @@ jobs:
               private float lookLastX, lookLastY;
               private float accX, accY;
 
-              // klikniecie myszka w menu
+              // menu: caly ekran = touchpad (przesuwanie palca = ruch kursora, dotkniecie nie klika)
               private int menuPtr = -1;
-              // tryb touchpada w menu + przewijanie dwoma palcami
-              private boolean menuPad, autoMode = true;
-              private boolean tpDragging, tpLong, tpMoving, menuCancelled, scrolling;
-              private long tpDownTime, tpLastTapEnd;
-              private float tpDownX, tpDownY, menuCurY;
+              private boolean autoMode = true;
+              private boolean scrolling;
+              private float menuGain = 1.5f;   // predkosc kursora w menu (mnoznik)
+              private float menuCurX, menuCurY;
               private int scrollPtr = -1;
               private float scrollY1, scrollY2, scrollLastAvg, scrollAcc;
-              private final Runnable longPressRun = new Runnable() {
-                  @Override
-                  public void run() {
-                      if (menuPtr < 0 || !menuPad || tpDragging || tpMoving || scrolling || menuCancelled) return;
-                      tpLong = true;
-                      buzz();
-                      mouseDown(MotionEvent.BUTTON_SECONDARY);
-                      postDelayed(() -> mouseUp(MotionEvent.BUTTON_SECONDARY), 60);
-                  }
-              };
               private float menuLastX, menuLastY, menuAccX, menuAccY;
               private int mouseMask = 0;
 
@@ -1143,7 +1116,7 @@ jobs:
                   alpha = prefs.getFloat("alpha2", 0.5f);
                   sens = prefs.getFloat("sens2", 1.0f);
                   engineSens = Math.max(1f, prefs.getFloat("mouse_sens", 5f));
-                  menuPad = prefs.getBoolean("menu_touchpad", false);
+                  menuGain = clamp(prefs.getFloat("menu_gain", 1.5f), 0.5f, 3.0f);
                   autoMode = prefs.getBoolean("auto_mode", true);
                   iconPaint.setStrokeCap(Paint.Cap.ROUND);
                   iconPaint.setStrokeJoin(Paint.Join.ROUND);
@@ -1223,7 +1196,8 @@ jobs:
                       .putBoolean("gyro_invx", gyroInvX).putBoolean("gyro_invy", gyroInvY)
                       .putFloat("btn_scale", btnScale).putFloat("joy_scale", joyScale)
                       .putBoolean("float_joy", floatJoy).putBoolean("auto_run", autoRun)
-                      .putBoolean("haptic", haptic).putBoolean("ads_slow", adsSlow).apply();
+                      .putBoolean("haptic", haptic).putBoolean("ads_slow", adsSlow)
+                      .putFloat("menu_gain", menuGain).apply();
               }
 
               public float getGyroSens() {
@@ -1469,7 +1443,7 @@ jobs:
 
               // ---------------------------------------------------------------- tryby
 
-              // MENU HYBRID: krzyzak + OK/BACK; dotyk pozycji menu = bezposredni klik mysza.
+              // MENU: caly ekran = touchpad (kursor), OK = klik (OGIEN), BACK = ESC.
               // GRA: joystick, ogien i rozgladanie.
               public void setMenuMode(boolean m) {
                   if (m == menuMode) return;
@@ -1479,16 +1453,12 @@ jobs:
                   invalidate();
               }
 
-              public boolean isMenuPad() {
-                  return menuPad;
+              public float getMenuGain() {
+                  return menuGain;
               }
 
-              public void setMenuPad(boolean v) {
-                  if (v == menuPad) return;
-                  releaseAll();
-                  menuPad = v;
-                  prefs.edit().putBoolean("menu_touchpad", v).apply();
-                  invalidate();
+              public void setMenuGain(float v) {
+                  menuGain = clamp(v, 0.5f, 3.0f);
               }
 
               public boolean isAutoMode() {
@@ -1556,18 +1526,10 @@ jobs:
                       addQuickButtons(gameBtns);
                       addGyroButton(gameBtns);
                   } else {
-                      // Hybrydowe menu: krzyzak + zatwierdzanie/cofanie,
-                      // a dotkniecie dowolnej pozycji menu nadal klika ja bezposrednio.
-                      // Rozmiar MEDIUM: wygodne cele dotykowe bez zaslaniania interfejsu.
+                      // Menu = touchpad: caly ekran przesuwa kursor, dotkniecie NIE klika.
+                      // OK = OGIEN (lewy przycisk myszy) = klik. Przytrzymaj OK jednym palcem i przesuwaj kursor drugim = przeciaganie.
                       menuBtns.clear();
-                      float pcx = 112 * d;
-                      float pcy = h - 112 * d;
-                      float step = 62 * d;
-                      menuBtns.add(mk("▲", KeyEvent.KEYCODE_DPAD_UP, pcx, pcy - step, 32));
-                      menuBtns.add(mk("▼", KeyEvent.KEYCODE_DPAD_DOWN, pcx, pcy + step, 32));
-                      menuBtns.add(mk("◀", KeyEvent.KEYCODE_DPAD_LEFT, pcx - step, pcy, 32));
-                      menuBtns.add(mk("▶", KeyEvent.KEYCODE_DPAD_RIGHT, pcx + step, pcy, 32));
-                      menuBtns.add(mk("OK", KeyEvent.KEYCODE_ENTER, w - 112 * d, h - 112 * d, 42));
+                      menuBtns.add(mk("OK", K_FIRE, w - 112 * d, h - 112 * d, 46));
                       menuBtns.add(mk("BACK", KeyEvent.KEYCODE_ESCAPE, w - 52 * d, 52 * d, 32));
                   }
               }
@@ -1653,9 +1615,9 @@ jobs:
                       }
                   }
 
-                  // Wersja 5 wprowadza nowy, sredni uklad HYBRID dla menu.
-                  // Nie ruszamy zapisanych ustawien sterowania podczas gry.
-                  if (!game && ver < 6) {
+                  // Wersja 7 menu: touchpad + OK = OGIEN, bez strzalek. Osobny klucz wersji, bo uklad gry zapisuje
+                  // pad_ver wczesniej w tym samym uruchomieniu. Nie ruszamy zapisanych przyciskow gry.
+                  if (!game && prefs.getInt("pad_menu_ver", 0) < MENU_VER) {
                       buildDefaults(false);
                       saveLayout(false);
                   }
@@ -1694,6 +1656,7 @@ jobs:
                   }
                   SharedPreferences.Editor ed = prefs.edit();
                   ed.putInt("pad_ver", LAYOUT_VER);
+                  if (!game) ed.putInt("pad_menu_ver", MENU_VER);
                   ed.putString(game ? "pad_game" : "pad_menu", sb.toString());
                   if (game) ed.putString("pad_joy", joyFx + "|" + joyFy);
                   ed.apply();
@@ -1852,7 +1815,13 @@ jobs:
                       return;
                   }
                   if (isMouse(b.key)) {
-                      mouseUp(mouseBit(b.key));
+                      final int bit = mouseBit(b.key);
+                      final long held = SystemClock.uptimeMillis() - b.pressAt;
+                      if (menuMode && held < 60) {
+                          postDelayed(() -> mouseUp(bit), 60 - held);
+                      } else {
+                          mouseUp(bit);
+                      }
                   } else {
                       releaseKey(b);
                       if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) {
@@ -1932,68 +1901,20 @@ jobs:
                   }
               }
 
-              // Menu RTCW przesuwa kursor WZGLEDNIE (1 px myszy = 1 jednostka ukladu 640x480, kursor jest
-              // przycinany do krawedzi). Dlatego: "dom" w lewy gorny rog, dojazd do punktu dotyku, klik.
+              // Menu RTCW przesuwa kursor WZGLEDNIE (1 px myszy = 1 jednostka ukladu 640x480, kursor jest przycinany do krawedzi).
+              // Caly ekran dziala jak touchpad: przesuwanie palca = ruch kursora. Dotkniecie NIE klika - klika przycisk OK (OGIEN).
               private void menuDown(int id, float x, float y) {
-                  menuCancelled = false;
+                  menuPtr = id;
+                  menuLastX = x;
+                  menuLastY = y;
+                  menuCurX = x;
                   menuCurY = y;
-                  if (menuPad) {
-                      padDown(id, x, y);
-                      return;
-                  }
-                  menuPtr = id;
-                  SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, -800f, -600f, true);
-                  SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE,
-                      Math.round(clamp(x - vpL(), 0, vpW()) * 640f / vpW()),
-                      Math.round(clamp(y - vpT(), 0, vpH()) * 480f / vpH()), true);
-                  menuLastX = x;
-                  menuLastY = y;
                   menuAccX = 0;
                   menuAccY = 0;
-                  mouseDown(MotionEvent.BUTTON_PRIMARY);
-              }
-
-              // ---- touchpad: palec przesuwa kursor (wzglednie), tap = klik, przytrzymanie = prawy przycisk,
-              //      tap i od razu dotyk + przeciaganie = przeciaganie (suwaki)
-              private void padDown(int id, float x, float y) {
-                  menuPtr = id;
-                  menuLastX = x;
-                  menuLastY = y;
-                  menuAccX = 0;
-                  menuAccY = 0;
-                  tpDownX = x;
-                  tpDownY = y;
-                  tpMoving = false;
-                  tpLong = false;
-                  tpDownTime = SystemClock.uptimeMillis();
-                  tpDragging = tpDownTime - tpLastTapEnd < 300;
-                  if (tpDragging) mouseDown(MotionEvent.BUTTON_PRIMARY);
-                  else postDelayed(longPressRun, 500);
-              }
-
-              private void padUp() {
-                  removeCallbacks(longPressRun);
-                  if (menuCancelled || tpLong) return;
-                  if (tpDragging) {
-                      mouseUp(MotionEvent.BUTTON_PRIMARY);
-                      tpLastTapEnd = 0;
-                      return;
-                  }
-                  long now = SystemClock.uptimeMillis();
-                  if (!tpMoving && now - tpDownTime < 300) {
-                      buzz();
-                      mouseDown(MotionEvent.BUTTON_PRIMARY);
-                      postDelayed(() -> mouseUp(MotionEvent.BUTTON_PRIMARY), 60);
-                      tpLastTapEnd = now;
-                  }
               }
 
               // drugi palec w menu = przewijanie listy (kolko myszy)
               private void startScroll(int id, float y2) {
-                  removeCallbacks(longPressRun);
-                  if (!menuPad || tpDragging) mouseUp(MotionEvent.BUTTON_PRIMARY);
-                  menuCancelled = true;
-                  tpDragging = false;
                   scrolling = true;
                   scrollPtr = id;
                   scrollY1 = menuCurY;
@@ -2018,21 +1939,16 @@ jobs:
                   scrolling = false;
                   scrollPtr = -1;
                   scrollAcc = 0;
+                  // palec kursora zostaje tam gdzie jest - bez skoku kursora po przewijaniu
+                  menuLastX = menuCurX;
+                  menuLastY = menuCurY;
+                  menuAccX = 0;
+                  menuAccY = 0;
               }
 
               private void menuMove(float x, float y) {
-                  if (menuPad && !tpDragging && !tpMoving) {
-                      float ddx = x - tpDownX, ddy = y - tpDownY;
-                      if (ddx * ddx + ddy * ddy < (8 * dp) * (8 * dp)) return;   // drobne drgniecie palca nie rusza kursora przed tapnieciem
-                      tpMoving = true;
-                      removeCallbacks(longPressRun);
-                      menuLastX = x;
-                      menuLastY = y;
-                      return;
-                  }
-                  float gain = menuPad ? 1.3f : 1f;
-                  menuAccX += (x - menuLastX) * 640f / vpW() * gain;
-                  menuAccY += (y - menuLastY) * 480f / vpH() * gain;
+                  menuAccX += (x - menuLastX) * 640f / vpW() * menuGain;
+                  menuAccY += (y - menuLastY) * 480f / vpH() * menuGain;
                   menuLastX = x;
                   menuLastY = y;
                   int ix = (int) menuAccX;
@@ -2040,6 +1956,7 @@ jobs:
                   if (ix != 0 || iy != 0) {
                       menuAccX -= ix;
                       menuAccY -= iy;
+                      // mouseMask: przy przytrzymanym OK ruch kursora = przeciaganie (suwaki)
                       SDLActivity.onNativeMouse(mouseMask, MotionEvent.ACTION_MOVE, ix, iy, true);
                   }
               }
@@ -2065,7 +1982,7 @@ jobs:
                       }
                   }
 
-                  // w menu: kazde dotkniecie poza przyciskami = lewy przycisk myszy
+                  // w menu: dotkniecie poza przyciskami = touchpad (ruch kursora), drugi palec = przewijanie; bez klikniecia
                   if (menuMode) {
                       if (menuPtr < 0) menuDown(id, x, y);
                       else if (scrollPtr < 0 && id != menuPtr) startScroll(id, y);
@@ -2115,6 +2032,7 @@ jobs:
 
                   if (menuMode) {
                       if (id == menuPtr) {
+                          menuCurX = x;
                           menuCurY = y;
                           if (scrolling) {
                               scrollY1 = y;
@@ -2163,13 +2081,7 @@ jobs:
 
                   if (id == menuPtr) {
                       menuPtr = -1;
-                      if (scrolling) {
-                          endScroll();
-                      } else if (menuPad) {
-                          padUp();
-                      } else if (!menuCancelled) {
-                          mouseUp(MotionEvent.BUTTON_PRIMARY);
-                      }
+                      if (scrolling) endScroll();
                   }
               }
 
@@ -2191,14 +2103,9 @@ jobs:
                   }
                   movePtr = -1;
                   lookPtr = -1;
-                  removeCallbacks(longPressRun);
                   scrolling = false;
                   scrollPtr = -1;
-                  tpDragging = false;
-                  if (menuPtr >= 0) {
-                      menuPtr = -1;
-                      mouseUp(MotionEvent.BUTTON_PRIMARY);
-                  }
+                  menuPtr = -1;
                   if (mouseMask != 0) {
                       mouseMask = 0;
                       SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, true);
@@ -2436,7 +2343,7 @@ jobs:
                   String lb = b.label == null ? "" : b.label;
                   boolean def = lb.contains("  ");
                   switch (b.key) {
-                      case K_FIRE: return "fire";
+                      case K_FIRE: return "OK".equals(lb) ? "ok" : "fire";
                       case K_MOUSE2: return "aim";
                       case K_MOUSE3: return "mouse3";
                       case K_GYRO:
@@ -2487,7 +2394,7 @@ jobs:
 
               private void drawBtn(Canvas c, Btn b, boolean pressed, boolean edit) {
                   final float r = b.r;
-                  final boolean fire = b.key == K_FIRE;
+                  final boolean fire = b.key == K_FIRE && !"OK".equals(b.label);
                   if (b.body == null || b.bodyR != r || b.bodyFire != fire) {
                       int c0 = fire ? 0xFF5E211A : 0xFF2E2C26;
                       int c1 = fire ? 0xFF1F0B09 : 0xFF0E0D0B;
