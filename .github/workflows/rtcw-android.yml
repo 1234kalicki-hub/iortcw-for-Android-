@@ -337,58 +337,9 @@ jobs:
           build_engine COOP wolfcoop
           # dane moda co-op (skrypty, menu)
           (cd COOP/media/sp_pak_coop1 && zip -qr "$GITHUB_WORKSPACE/gamelibs/coop/sp_pak_coop1.pk3" .)
+          (cd COOP/main && zip -qr "$GITHUB_WORKSPACE/gamelibs/coop/sp_pak_coop1.pk3" ui)
           cp COOP/media/sp_pak4.pk3 "$GITHUB_WORKSPACE/gamelibs/coop/"
           grep -rn "ARCH_STRING" --include=*.c SP/code/sys MP/code/sys 2>/dev/null | head -5 || true
-
-      - name: Boty - zrodla
-        run: |
-          set -e
-          cd "$GITHUB_WORKSPACE"
-          sudo apt-get update && sudo apt-get install -y ninja-build
-          git clone --depth 1 https://github.com/S4NDM4NN/s4ndmod26.git mod26
-          curl -fL https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.bz2 | tar xj
-
-      - name: Boost dla Androida
-        run: |
-          set -e
-          cd "$GITHUB_WORKSPACE"
-          TC="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "using clang : android : $TC/aarch64-linux-android24-clang++ : <archiver>$TC/llvm-ar <ranlib>$TC/llvm-ranlib ;" > "$HOME/user-config.jam"
-          cd boost_1_83_0
-          ./bootstrap.sh
-          ./b2 -j"$(nproc)" toolset=clang-android target-os=android link=static variant=release cxxflags=-fPIC \
-            --with-system --with-filesystem --with-regex --with-date_time --prefix="$GITHUB_WORKSPACE/boost" install
-
-      - name: Omni-bot
-        run: |
-          set -e -o pipefail
-          cd "$GITHUB_WORKSPACE"
-          cmake -S mod26/omnibot -B ob -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
-            -DOMNIBOT_ET=OFF -DOMNIBOT_RTCW=ON -DOMNIBOT_STATIC_BOOST=ON -DANDROID_DISABLE_FORMAT_STRING_CHECKS=ON \
-            -DBoost_DIR="$GITHUB_WORKSPACE/boost/lib/cmake/Boost-1.83.0" -DCMAKE_FIND_ROOT_PATH="$GITHUB_WORKSPACE/boost"
-          cmake --build ob 2>&1 | tee omnibot.log
-
-      - name: Moduly gry (qagame, cgame, ui)
-        run: |
-          set -e -o pipefail
-          cd "$GITHUB_WORKSPACE/mod26/mod/src"
-          "$GITHUB_WORKSPACE/boost_1_83_0/b2" -j"$(nproc)" toolset=clang-android target-os=android variant=release cflags=-fPIC cxxflags=-fPIC 2>&1 | tee "$GITHUB_WORKSPACE/mod.log"
-
-      - name: Boty - paczka bots.zip
-        run: |
-          set -e
-          cd "$GITHUB_WORKSPACE"
-          B=botpack; mkdir -p $B/boty $B/omni-bot/rtcw content
-          for m in qagame cgame ui; do cp "$(find mod26/mod/src/build -name "$m.mp.*.so" | head -1)" $B/boty/$m.mp.arm64.so; done
-          unzip -qo mod26/assets/game/ob_media.pk3 -d content
-          for d in ui_mp sound models scripts gfx fonts; do cp -r mod26/mod/main/$d content/; done
-          (cd content && zip -qr ../$B/boty/zz_boty.pk3 .)
-          cp ob/RTCW/omnibot_rtcw.aarch64.so $B/omni-bot/
-          cp -r mod26/assets/global_scripts $B/omni-bot/
-          cp -r mod26/assets/nav mod26/assets/scripts $B/omni-bot/rtcw/
-          (cd $B && zip -qr ../bots.zip .)
 
       - name: Generate Android project
         run: |
@@ -403,7 +354,6 @@ jobs:
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JL/"
           cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$GITHUB_WORKSPACE"/native/libcurl.so "$GITHUB_WORKSPACE"/native/libwolfcoop.so "$JL/"
           cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$GITHUB_WORKSPACE"/gamelibs/coop "$P/app/src/main/assets/gamelibs/"
-          cp "$GITHUB_WORKSPACE/bots.zip" "$P/app/src/main/assets/"
 
           cat > "$P/settings.gradle" <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -846,12 +796,6 @@ jobs:
                   et.setHint("addbot / map mp_beach / connect IP");
                   new AlertDialog.Builder(this).setTitle(t("Komenda", "Command")).setView(et)
                       .setPositiveButton(t("Wykonaj", "Run"), (d, w) -> nativeCommand(et.getText().toString()))
-                      .setNeutralButton(t("Boty", "Bots"), (d, w) -> {
-                          final String[] cmds = { "bot addbot", "bot maxbots 6", "bot maxbots 12", "bot maxbots 0", "bot kickall" };
-                          new AlertDialog.Builder(this).setItems(new String[] { t("Dodaj bota", "Add bot"), t("Graj 6 botami", "6 bots"),
-                              t("Graj 12 botami", "12 bots"), t("Wyłącz boty", "Bots off"), t("Wyrzuć wszystkie", "Kick all") },
-                              (d2, i) -> nativeCommand(cmds[i])).show();
-                      })
                       .setNegativeButton(t("Zamknij", "Close"), null).show();
               }
 
@@ -2930,7 +2874,7 @@ jobs:
 
                   label(t("KONFIGURACJA ROZGRYWKI", "GAME SETUP"));
                   label(t("Tryb gry", "Game mode"));
-                  spMode = spin(new String[] { t("☠  KAMPANIA — SINGLEPLAYER", "☠  CAMPAIGN — SINGLEPLAYER"), "⚔  MULTIPLAYER — SIEĆ", "★  CO-OP", "🤖  BOTY" }, "mode");
+                  spMode = spin(new String[] { t("☠  KAMPANIA — SINGLEPLAYER", "☠  CAMPAIGN — SINGLEPLAYER"), "⚔  MULTIPLAYER — SIEĆ", "★  CO-OP" }, "mode");
                   modeHint = new TextView(this);
                   modeHint.setText(t("SINGLEPLAYER: kampania i zapis postępu. MULTIPLAYER: rozgrywka sieciowa i nick gracza.", "SINGLEPLAYER: campaign and saved progress. MULTIPLAYER: online play and player name."));
                   modeHint.setTextColor(Color.rgb(143, 151, 158));
@@ -2944,6 +2888,11 @@ jobs:
                   serverButton.setText(t("⚔  CENTRUM SERWERÓW MP", "⚔  MULTIPLAYER SERVER HUB"));
                   serverButton.setOnClickListener(v -> serverHub());
                   box.addView(serverButton);
+
+                  Button dlButton = new Button(this);
+                  dlButton.setText(t("⬇  CENTRUM POBIERANIA (co-op, grafika)", "⬇  DOWNLOAD CENTER (co-op, graphics)"));
+                  dlButton.setOnClickListener(v -> downloadHub());
+                  box.addView(dlButton);
 
                   label(t("OBRAZ I WYDAJNOŚĆ", "DISPLAY & PERFORMANCE"));
                   label(t("Rozdzielczość renderowania", "Render resolution"));
@@ -3626,8 +3575,7 @@ jobs:
                   tp.edit().putBoolean("haptic", cbHaptic.isChecked()).apply();
                   tp.edit().putFloat("mouse_sens", 1.0f + sbLook.getProgress() * 0.5f)
                       .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
-                  boolean bots = spMode.getSelectedItemPosition() == 3;
-                  boolean mp = spMode.getSelectedItemPosition() == 1 || bots;
+                  boolean mp = spMode.getSelectedItemPosition() == 1;
                   final int[] rs = resolve();
                   File home = getFilesDir(), base = base();
                   new File(base, "main").mkdirs();
@@ -3638,15 +3586,10 @@ jobs:
 
                   StringBuilder a = new StringBuilder();
                   a.append("+set fs_basepath ").append(base).append(" +set fs_homepath ").append(home);
-                  int vm = (!mp || bots || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
+                  int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
                   a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
                   if (coop) a.append(" +set fs_game coopmain");
                   if (mp || coop) a.append(" +set rate 25000 +set snaps 40 +set cl_maxpackets 125");
-                  if (bots) {
-                      unzipBots(home);
-                      a.append(" +set fs_game boty +set sv_pure 0 +set omnibot_enable 1 +set omnibot_path ").append(home).append("/omni-bot");
-                      if (etArgs.getText().toString().indexOf("+map") < 0) a.append(" +set g_gametype 5 +map mp_beach");
-                  }
                   a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 1 +set logfile 2");
                   // Skalowanie obrazu: 0x0 = natywna rozdzielczosc ekranu, inaczej tryb wlasny + stala powierzchnia (GameActivity)
                   if (rs[0] > 0) {
@@ -3912,18 +3855,75 @@ jobs:
                   dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
               }
 
-              void unzipBots(File out) {
-                  try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(getAssets().open("bots.zip"))) {
-                      java.util.zip.ZipEntry e;
-                      while ((e = z.getNextEntry()) != null) {
-                          File f = new File(out, e.getName());
-                          if (e.isDirectory()) { f.mkdirs(); continue; }
-                          f.getParentFile().mkdirs();
-                          try (OutputStream os = new FileOutputStream(f)) { copy(z, os); }
+              File dlDir(boolean coop) {
+                  File d = coop ? new File(getFilesDir(), "coopmain") : new File(base(), "main");
+                  d.mkdirs();
+                  return d;
+              }
+
+              void downloadHub() {
+                  String[] items = { t("Pobierz dla CO-OP (mapy)", "Download for CO-OP (maps)"),
+                      t("Pobierz mod graficzny / mapę", "Download graphics mod / map"),
+                      t("Usuń pobrane", "Remove downloads") };
+                  new AlertDialog.Builder(this).setTitle(t("Centrum pobierania", "Download center"))
+                      .setItems(items, (d, i) -> { if (i == 2) removeDownloads(); else askUrl(i == 0); }).show();
+              }
+
+              void askUrl(boolean coop) {
+                  final EditText et = new EditText(this);
+                  et.setSingleLine(true);
+                  et.setHint("https://.../plik.pk3 / .zip");
+                  new AlertDialog.Builder(this).setTitle(t("Wklej link", "Paste link")).setView(et)
+                      .setPositiveButton(t("Pobierz", "Download"), (d, w) -> fetch(et.getText().toString().trim(), dlDir(coop)))
+                      .setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
+              void fetch(String link, File dir) {
+                  Toast.makeText(this, t("Pobieranie...", "Downloading..."), Toast.LENGTH_SHORT).show();
+                  new Thread(() -> {
+                      String msg;
+                      File tmp = new File(dir, "download.tmp");
+                      try {
+                          java.net.URLConnection c = new java.net.URL(link).openConnection();
+                          c.setConnectTimeout(15000);
+                          c.setReadTimeout(30000);
+                          try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(tmp)) { copy(in, os); }
+                          String path = new java.net.URL(link).getPath();
+                          String name = path.substring(path.lastIndexOf('/') + 1);
+                          int n = 0;
+                          if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".pk3")) {
+                              if (tmp.renameTo(new File(dir, "zz_dl_" + name))) n = 1;
+                          } else {
+                              try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(new java.io.FileInputStream(tmp))) {
+                                  java.util.zip.ZipEntry e;
+                                  while ((e = z.getNextEntry()) != null) {
+                                      String f = new File(e.getName()).getName();
+                                      if (e.isDirectory() || !f.toLowerCase(java.util.Locale.ROOT).endsWith(".pk3")) continue;
+                                      try (OutputStream os = new FileOutputStream(new File(dir, "zz_dl_" + f))) { copy(z, os); }
+                                      n++;
+                                  }
+                              }
+                          }
+                          msg = n > 0 ? t("Gotowe, plików pk3: ", "Done, pk3 files: ") + n : t("W linku nie ma pliku pk3", "No pk3 file at this link");
+                      } catch (Exception ex) {
+                          msg = t("Błąd: ", "Error: ") + ex;
                       }
-                  } catch (Exception ex) {
-                      Toast.makeText(this, "bots: " + ex, Toast.LENGTH_LONG).show();
+                      tmp.delete();
+                      final String m = msg;
+                      runOnUiThread(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+                  }).start();
+              }
+
+              void removeDownloads() {
+                  final java.util.ArrayList<File> list = new java.util.ArrayList<>();
+                  for (boolean coop : new boolean[] { false, true }) {
+                      File[] fs = dlDir(coop).listFiles((d, n) -> n.startsWith("zz_dl_"));
+                      if (fs != null) java.util.Collections.addAll(list, fs);
                   }
+                  String[] names = new String[list.size()];
+                  for (int i = 0; i < names.length; i++) names[i] = list.get(i).getParentFile().getName() + "/" + list.get(i).getName().substring(6);
+                  new AlertDialog.Builder(this).setTitle(t("Dotknij, aby usunąć", "Tap to remove"))
+                      .setItems(names, (d, i) -> list.get(i).delete()).show();
               }
 
               void copyAssets(String dir, File out) {
@@ -3958,6 +3958,16 @@ jobs:
                       } else sb.append(t("(brak pliku)", "(no file)")).append('\n');
                   } catch (Exception e) { sb.append("err: ").append(e).append('\n'); }
                   try {
+                      // logi co-opa leza w coopmain
+                      for (String n : new String[] { "coopmain/qconsole.log", "coopmain/rtcwconsole.log", "coopmain/crashlog.txt" }) {
+                          File x = new File(getFilesDir(), n);
+                          if (!x.exists()) continue;
+                          try {
+                              byte[] all = java.nio.file.Files.readAllBytes(x.toPath());
+                              int from = Math.max(0, all.length - 20000);
+                              sb.append("\n=== ").append(n).append(" ===\n").append(new String(all, from, all.length - from));
+                          } catch (Exception ex) { sb.append(ex); }
+                      }
                       File cf = new File(getFilesDir(), "main/crashlog.txt");
                       if (cf.exists()) {
                           sb.append("\n=== crashlog.txt ===\n");
