@@ -2,12 +2,19 @@ name: rtcw-android
 
 # Buduje iortcw (SP + MP) jako APK na Androida (arm64-v8a):
 #  - silnik z Makefile repo (cross-compile NDK), SDL2 2.30.x, OpenGL przez gl4es
-#  - launcher (PL/EN, SP/MP, nick gracza, skalowanie obrazu (100%/50%/33%/640x480/wlasna) z czarnymi pasami,
+#  - launcher (PL/EN, SP/MP, nick gracza, skalowanie obrazu (100%/50%/33%/640x480/wlasna) na pelny ekran; czarne pasy opcjonalnie,
 #    jakosc grafiki, FOV, edytor cfg, import pk3, argumenty)
 #  - sterowanie dotykowe jak w quake2 android.yml: tryby GRA / MENU (w menu dotyk = klik myszka),
 #    joystick, rozgladanie, edytor ukladu (osobny uklad dla gry i menu), klawiatura ekranowa
 #  - zyroskop (wl./wyl. przyciskiem na pasku lub na ekranie, czulosc + odwracanie osi w OPCJACH),
 #    tryb przelacznika per przycisk, plywajacy joystick, auto-bieg, wibracja, skalowanie przyciskow
+#  - klawisz UZYJ/AKTYWUJ = F; bindy (+activate, +zoom, +leanright) i czulosc myszy ida przez plik rtcw_android.cfg
+#    (+exec) - silnik tnie linie polecen na kazdym '+', takze w cudzyslowie, wiec bind "+activate" w argumentach nie dzialal
+#  - nowe ikony przyciskow ekranowych (rysowane wektorowo), launcher w stylu RTCW (metal, mosiadz, krew)
+#  - MENU: automatyczne przelaczanie MENU/GRA (silnik zglasza Key_GetCatcher przez JNI), tryb touchpada (kursor + tap = klik,
+#    przytrzymanie = prawy przycisk, tap-i-przeciagnij = przeciaganie suwakow), dwa palce = przewijanie list (kolko myszy)
+#  - czulosc MYSZY (cvar sensitivity silnika) w launcherze zamiast osobnej czulosci dotyku
+#  - 4 zapisywane motywy launchera: Castle, Field Ops, Steel i Classic
 #  - gra dziala w osobnym procesie (:game) zabijanym razem z aktywnoscia -> poprawny drugi start (bez czarnego ekranu)
 # Wynik: artefakt rtcw-android-apk (app-debug.apk)
 
@@ -19,7 +26,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
       SDL_TAG: release-2.30.8
@@ -213,6 +220,18 @@ jobs:
           }
           EOF
 
+          cat > "$GITHUB_WORKSPACE/catcher.c" <<'EOF'
+          #include <jni.h>
+          extern int Key_GetCatcher(void);
+          extern int Cvar_VariableIntegerValue(const char *var_name);
+          /* -1 = silnik jeszcze nie wystartowal; 0 = gra bez menu/konsoli/czatu; inaczej maska KEYCATCH_* */
+          JNIEXPORT jint JNICALL Java_com_rtcw_android_GameActivity_nativeGetCatcher(JNIEnv *env, jclass cls)
+          {
+              if (!Cvar_VariableIntegerValue("cl_running")) return -1;
+              return Key_GetCatcher();
+          }
+          EOF
+
           build_engine() {
             D="$1"; LIBNAME="$2"; L=$(echo "$D" | tr 'A-Z' 'a-z')
             cd "$GITHUB_WORKSPACE/$D"
@@ -236,14 +255,16 @@ jobs:
             echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
             find "$B" -maxdepth 1 -type d
             "$TC/aarch64-linux-android24-clang" -fPIC -c "$GITHUB_WORKSPACE/logshim.c" -o "$OUT/logshim.o"
+            "$TC/aarch64-linux-android24-clang" -fPIC -c "$GITHUB_WORKSPACE/catcher.c" -o "$OUT/catcher.o"
             set +e
-            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS "$OUT/logshim.o" \
+            "$TC/aarch64-linux-android24-clang++" -static-libstdc++ -shared -o "$OUT/lib$LIBNAME.so" $OBJS "$OUT/logshim.o" "$OUT/catcher.o" \
               -L"$SDLLIBS" -L"$GLDIR" -lSDL2 -lGL -llog -ldl -lm -landroid \
               -Wl,--allow-shlib-undefined 2>&1 | tee "$GITHUB_WORKSPACE/link-$D.log"
             LINKRC=${PIPESTATUS[0]}
             set -e
             if [ "$LINKRC" != "0" ]; then echo "::error::Link lib$LIBNAME.so nie powiodl sie (link-$D.log)"; tail -40 "$GITHUB_WORKSPACE/link-$D.log"; exit 1; fi
             nm -D "$OUT/lib$LIBNAME.so" > "$GITHUB_WORKSPACE/syms-$D.txt"
+            grep -q ' T Java_com_rtcw_android_GameActivity_nativeGetCatcher' "$GITHUB_WORKSPACE/syms-$D.txt" || { echo "::error::Brak JNI nativeGetCatcher w lib$LIBNAME.so"; exit 1; }
             if ! grep -q ' T SDL_main' "$GITHUB_WORKSPACE/syms-$D.txt"; then
               echo "::error::Brak SDL_main w lib$LIBNAME.so (sys_main.c nie dolaczyl SDL.h?)"; grep -n ' T main' "$GITHUB_WORKSPACE/syms-$D.txt" || true; exit 1
             fi
@@ -309,28 +330,28 @@ jobs:
           EOF
           cat > "$P/app/src/main/res/values/colors.xml" <<'EOF'
           <resources>
-              <color name="rtcw_bg">#101315</color>
-              <color name="rtcw_panel">#1B2225</color>
-              <color name="rtcw_amber">#D69A3A</color>
+              <color name="rtcw_bg">#07090D</color>
+              <color name="rtcw_panel">#11161B</color>
+              <color name="rtcw_amber">#9B302D</color>
           </resources>
           EOF
           cat > "$P/app/src/main/res/mipmap-anydpi/ic_launcher.xml" <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-              <path android:fillColor="#101315" android:pathData="M0,0h108v108h-108z"/>
-              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
-              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#07090D" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#9B302D" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#07090D" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
               <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
-              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+              <path android:fillColor="#9B302D" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
           </vector>
           EOF
           cat > "$P/app/src/main/res/drawable/ic_launcher_foreground.xml" <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-              <path android:fillColor="#D69A3A" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
-              <path android:fillColor="#101315" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
+              <path android:fillColor="#9B302D" android:pathData="M17,20 L39,27 L54,17 L69,27 L91,20 L86,48 L78,73 L54,94 L30,73 L22,48 Z"/>
+              <path android:fillColor="#07090D" android:pathData="M29,34 L44,40 L54,31 L64,40 L79,34 L73,53 L54,77 L35,53 Z"/>
               <path android:fillColor="#E7D7B5" android:pathData="M35,46 L49,49 L54,43 L59,49 L73,46 L66,57 L54,67 L42,57 Z"/>
-              <path android:fillColor="#D69A3A" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
+              <path android:fillColor="#9B302D" android:pathData="M49,57 L54,53 L59,57 L54,64 Z"/>
           </vector>
           EOF
           cat > "$P/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
@@ -408,7 +429,50 @@ jobs:
               }
 
               private TouchPad pad;
-              private Button toggle, gyroBtn, kbBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+              private Button toggle, gyroBtn, kbBtn, padBtn, optBtn, editBtn, addBtn, switchBtn, resetBtn, doneBtn;
+
+              // Silnik zglasza stan klawiszy (menu / konsola / czat / gra) przez JNI - dzieki temu nakladka sama
+              // przelacza sie miedzy MENU a GRA. Wartosc -1 = silnik jeszcze nie wystartowal.
+              public static native int nativeGetCatcher();
+
+              private final android.os.Handler pollHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+              private boolean autoOk = true;
+              private int autoLast = -1, autoCand = -1, autoCandN = 0;
+              private final Runnable pollRun = new Runnable() {
+                  @Override
+                  public void run() {
+                      try {
+                          if (pad != null && pad.isAutoMode() && autoOk) {
+                              if (state == S_EDIT) {
+                                  autoLast = -1;
+                                  autoCandN = 0;
+                              } else {
+                                  int c = nativeGetCatcher();
+                                  if (c >= 0) {
+                                      int want = (c == 0) ? S_GAME : S_MENU;
+                                      if (want == autoLast) {
+                                          autoCandN = 0;
+                                      } else {
+                                          if (want == autoCand) autoCandN++;
+                                          else {
+                                              autoCand = want;
+                                              autoCandN = 1;
+                                          }
+                                          if (autoCandN >= 2) {   // stabilny stan przez ~300 ms (bez migotania przy ladowaniu)
+                                              autoLast = want;
+                                              autoCandN = 0;
+                                              if (state != want) applyState(want);
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (UnsatisfiedLinkError err) {
+                          autoOk = false;
+                      }
+                      pollHandler.postDelayed(this, 150);
+                  }
+              };
               private int state = S_MENU;
               private boolean pl = true;
 
@@ -435,6 +499,7 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  hideSystemUi();
                   pl = getSharedPreferences("launcher", MODE_PRIVATE).getString("lang", "pl").equals("pl");
                   int[] vp = applyRenderSize();
 
@@ -446,55 +511,100 @@ jobs:
                       String args = getIntent().getStringExtra("args");
                       boolean goGame = args != null && args.toLowerCase().matches("(?s).*(^|\\s)\\+(map|devmap|spmap|spdevmap|load)\\s.*");
                       applyState(goGame ? S_GAME : S_MENU);
+                      pollHandler.postDelayed(pollRun, 600);
                   }
               }
 
+              private void hideSystemUi() {
+                  final int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                      | View.SYSTEM_UI_FLAG_FULLSCREEN
+                      | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                      | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                  getWindow().getDecorView().setSystemUiVisibility(flags);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideSystemUi();
+              }
+
+              private SurfaceView findSurface(View view) {
+                  if (view instanceof SurfaceView) return (SurfaceView) view;
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          SurfaceView found = findSurface(group.getChildAt(i));
+                          if (found != null) return found;
+                      }
+                  }
+                  return null;
+              }
+
               /**
-               * Skalowanie obrazu: powierzchnia gry dostaje STALY rozmiar (resW x resH, takie same jak r_customwidth/height
-               * w silniku), a Android rozciaga ja sprzetowo na caly ekran. Silnik rysuje wiec w pelnej powierzchni
-               * (bez malego obrazka w rogu). Przy "zachowaj proporcje" powierzchnia jest centrowana z czarnymi pasami.
-               * Zwraca prostokat obrazu {left, top, w, h} w pikselach ekranu albo null (obraz na caly ekran).
+               * Silnik renderuje do bufora o wybranej rozdzielczosci (np. 640x480),
+               * a SurfaceView pozostaje dopasowany do calego ekranu. Android skaluje
+               * bufor sprzetowo do rozmiaru widoku. Czarne pasy sa opcjonalne.
                */
               private int[] applyRenderSize() {
                   int rw = getIntent().getIntExtra("resW", 0);
                   int rh = getIntent().getIntExtra("resH", 0);
                   if (rw <= 0 || rh <= 0) return null;
 
-                  View cv = SDLActivity.getContentView();
-                  SurfaceView sv = null;
-                  if (cv instanceof ViewGroup) {
-                      ViewGroup g = (ViewGroup) cv;
-                      for (int i = 0; i < g.getChildCount(); i++) {
-                          if (g.getChildAt(i) instanceof SurfaceView) {
-                              sv = (SurfaceView) g.getChildAt(i);
-                              break;
-                          }
-                      }
-                  }
+                  SurfaceView sv = findSurface(SDLActivity.getContentView());
                   if (sv == null) return null;
-
                   sv.getHolder().setFixedSize(rw, rh);
 
-                  if (!getIntent().getBooleanExtra("keepAr", true)) return null;
+                  if (!(sv.getParent() instanceof ViewGroup)) return null;
+                  ViewGroup parent = (ViewGroup) sv.getParent();
+                  boolean keepAspect = getIntent().getBooleanExtra("keepAr", false);
 
                   Point p = new Point();
                   getWindowManager().getDefaultDisplay().getRealSize(p);
                   int scrW = Math.max(p.x, p.y);
                   int scrH = Math.min(p.x, p.y);
-                  float sc = Math.min(scrW / (float) rw, scrH / (float) rh);
-                  int vw = Math.round(rw * sc);
-                  int vh = Math.round(rh * sc);
-                  if (Math.abs(vw - scrW) < 3 && Math.abs(vh - scrH) < 3) return null;
-                  if (!(sv.getParent() instanceof RelativeLayout)) return null;
 
-                  RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(vw, vh);
-                  lp.addRule(RelativeLayout.CENTER_IN_PARENT);
-                  sv.setLayoutParams(lp);
+                  if (!keepAspect) {
+                      ViewGroup.LayoutParams lp = sv.getLayoutParams();
+                      lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                      lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                      if (lp instanceof FrameLayout.LayoutParams) {
+                          ((FrameLayout.LayoutParams) lp).gravity = Gravity.CENTER;
+                      } else if (lp instanceof RelativeLayout.LayoutParams) {
+                          RelativeLayout.LayoutParams rp = (RelativeLayout.LayoutParams) lp;
+                          rp.addRule(RelativeLayout.CENTER_IN_PARENT);
+                      }
+                      sv.setLayoutParams(lp);
+                      return null;
+                  }
+
+                  float scale = Math.min(scrW / (float) rw, scrH / (float) rh);
+                  int vw = Math.max(1, Math.round(rw * scale));
+                  int vh = Math.max(1, Math.round(rh * scale));
+                  if (parent instanceof FrameLayout) {
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(vw, vh, Gravity.CENTER);
+                      sv.setLayoutParams(lp);
+                  } else if (parent instanceof RelativeLayout) {
+                      RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(vw, vh);
+                      lp.addRule(RelativeLayout.CENTER_IN_PARENT);
+                      sv.setLayoutParams(lp);
+                  } else {
+                      // Nieznany kontener: bez ryzyka malego okna zostaw pelny ekran.
+                      ViewGroup.LayoutParams lp = sv.getLayoutParams();
+                      lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                      lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                      sv.setLayoutParams(lp);
+                      return null;
+                  }
+                  if (Math.abs(vw - scrW) < 3 && Math.abs(vh - scrH) < 3) return null;
                   return new int[] { (scrW - vw) / 2, (scrH - vh) / 2, vw, vh };
               }
 
               @Override
               protected void onDestroy() {
+                  pollHandler.removeCallbacksAndMessages(null);
                   // zabezpieczenie: gdyby silnik sie zawiesil przy zamykaniu, proces i tak zginie
                   new Thread(() -> {
                       try {
@@ -583,10 +693,21 @@ jobs:
               private Button makeBarButton(String label, View.OnClickListener l) {
                   Button b = new Button(this);
                   b.setText(label);
-                  b.setTextSize(12);
+                  b.setTextSize(11);
                   b.setMinWidth(0);
                   b.setMinimumWidth(0);
-                  b.setAlpha(0.8f);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  b.setAllCaps(true);
+                  b.setTextColor(0xFFE8DFC8);
+                  b.setTypeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD));
+                  b.setPadding(22, 14, 22, 14);
+                  android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
+                      android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, new int[] { 0xEE2A2620, 0xEE0F0D0A });
+                  g.setStroke(2, 0xFF9C7B4A);
+                  g.setCornerRadius(4f);
+                  b.setBackground(g);
+                  b.setAlpha(0.9f);
                   b.setOnClickListener(l);
                   return b;
               }
@@ -594,7 +715,7 @@ jobs:
               private void addOverlay() {
                   FrameLayout overlay = new FrameLayout(this);
 
-                  pad = new TouchPad(this);
+                  pad = new TouchPad(this, getIntent().getBooleanExtra("mp", false));
                   pad.setListener(this);
 
                   overlay.addView(pad, new FrameLayout.LayoutParams(
@@ -616,6 +737,15 @@ jobs:
                   // pokazuje klawiature ekranowa (tekst trafia do konsoli, czatu, pol w menu)
                   kbBtn = makeBarButton(t("KLAWIATURA", "KEYBOARD"), v ->
                       SDLActivity.showTextInput(0, 0, 100, 100));
+
+                  padBtn = makeBarButton("", v -> {
+                      pad.setMenuPad(!pad.isMenuPad());
+                      updatePadBtn();
+                      if (pad.isMenuPad()) {
+                          Toast.makeText(this, t("Touchpad: przesuwaj palcem = kursor, tap = klik, przytrzymaj = prawy przycisk, tap i przeciągnij = przeciąganie, dwa palce = przewijanie",
+                              "Touchpad: drag = cursor, tap = click, hold = right click, tap then drag = drag, two fingers = scroll"), Toast.LENGTH_LONG).show();
+                      }
+                  });
 
                   optBtn = makeBarButton(t("OPCJE", "OPTIONS"), v -> showOptions());
 
@@ -642,6 +772,7 @@ jobs:
                   bar.addView(toggle);
                   bar.addView(gyroBtn);
                   bar.addView(kbBtn);
+                  bar.addView(padBtn);
                   bar.addView(optBtn);
                   bar.addView(editBtn);
                   bar.addView(addBtn);
@@ -658,6 +789,11 @@ jobs:
                   addContentView(overlay, new ViewGroup.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT,
                       ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              private void updatePadBtn() {
+                  if (padBtn == null || pad == null) return;
+                  padBtn.setText(t("KURSOR: ", "CURSOR: ") + (pad.isMenuPad() ? "PAD" : "TAP"));
               }
 
               private void updateGyroBtn() {
@@ -686,6 +822,8 @@ jobs:
                   setVisible(gyroBtn, s == S_GAME);
                   updateGyroBtn();
                   setVisible(kbBtn, s == S_MENU);
+                  setVisible(padBtn, s == S_MENU);
+                  updatePadBtn();
                   setVisible(optBtn, s == S_MENU);
                   setVisible(editBtn, s == S_MENU);
                   setVisible(addBtn, s == S_EDIT);
@@ -729,7 +867,7 @@ jobs:
               private void showOptions() {
                   final String[] items = {
                       t("Przezroczystość przycisków", "Button opacity"),
-                      t("Czułość rozglądania", "Look sensitivity"),
+                      t("Mnożnik czułości dotyku (czułość myszy: launcher)", "Touch look multiplier (mouse sensitivity: launcher)"),
                       t("Czułość żyroskopu", "Gyro sensitivity"),
                       t("Żyroskop: odwróć oś pionową: ", "Gyro: invert vertical axis: ") + onoff(pad.isGyroInvY()),
                       t("Żyroskop: odwróć oś poziomą: ", "Gyro: invert horizontal axis: ") + onoff(pad.isGyroInvX()),
@@ -738,7 +876,9 @@ jobs:
                       t("Joystick pływający: ", "Floating joystick: ") + onoff(pad.isFloatJoy()),
                       t("Auto-bieg (joystick do oporu): ", "Auto-sprint (stick to the edge): ") + onoff(pad.isAutoRun()),
                       t("Wibracja przy dotyku: ", "Haptic feedback: ") + onoff(pad.isHaptic()),
-                      t("Wolniejsze rozglądanie przy celowaniu: ", "Slower look while aiming: ") + onoff(pad.isAdsSlow())
+                      t("Wolniejsze rozglądanie przy celowaniu: ", "Slower look while aiming: ") + onoff(pad.isAdsSlow()),
+                      t("Auto-przełączanie MENU/GRA: ", "Auto MENU/PLAY switch: ") + onoff(pad.isAutoMode()),
+                      t("Menu: tryb touchpada (kursor): ", "Menu: touchpad (cursor) mode: ") + onoff(pad.isMenuPad())
                   };
                   new AlertDialog.Builder(this).setItems(items, (d, w) -> {
                       switch (w) {
@@ -782,8 +922,17 @@ jobs:
                               pad.setHaptic(!pad.isHaptic());
                               showOptions();
                               break;
-                          default:
+                          case 10:
                               pad.setAdsSlow(!pad.isAdsSlow());
+                              showOptions();
+                              break;
+                          case 11:
+                              pad.setAutoMode(!pad.isAutoMode());
+                              showOptions();
+                              break;
+                          default:
+                              pad.setMenuPad(!pad.isMenuPad());
+                              updatePadBtn();
                               showOptions();
                               break;
                       }
@@ -838,6 +987,10 @@ jobs:
           import android.content.SharedPreferences;
           import android.graphics.Canvas;
           import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RadialGradient;
+          import android.graphics.Shader;
+          import android.os.SystemClock;
           import android.hardware.Sensor;
           import android.hardware.SensorEvent;
           import android.hardware.SensorEventListener;
@@ -877,7 +1030,7 @@ jobs:
               public static final int K_GYRO_HOLD = -11;  // przycisk: zyroskop dziala tylko gdy przytrzymany
               private static final float GYRO_COUNTS_PER_DEG = 9.1f;  // ~1:1 przy domyslnym sensitivity 5 i m_yaw 0.022
 
-              private static final int LAYOUT_VER = 4;
+              private static final int LAYOUT_VER = 6;
 
               private static final int[] KC = {
                   KeyEvent.KEYCODE_W,
@@ -896,6 +1049,11 @@ jobs:
                   float lastX, lastY;
                   boolean toggle;    // tryb przelacznika (klik = wcisniete, kolejny klik = puszczone)
                   boolean latched;
+                  long pressAt;      // moment wcisniecia (minimalny czas przytrzymania klawisza)
+                  int gen;           // numer wcisniecia - uniewaznia opozniony KEY_UP
+                  RadialGradient body;
+                  float bodyR;
+                  boolean bodyFire;
 
                   Btn(String label, int key, float fx, float fy, float rdp) {
                       this.label = label;
@@ -924,11 +1082,13 @@ jobs:
               private final boolean[] ks = new boolean[4];
 
               private float alpha = 0.5f;   // przezroczystosc nakladki (0.1 - 1.0)
-              private float sens = 1.0f;    // czulosc rozgladania
+              private float sens = 1.0f;    // dodatkowy mnoznik dotyku (domyslnie 1.0 - czulosc ustawia sie w launcherze jako "sensitivity" silnika)
+              private float engineSens = 5f; // cvar sensitivity silnika (z launchera) - zyroskop jest o to kompensowany
+              private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
               private float gyroSens = 1.0f;
               private boolean gyroOn, gyroHold, gyroInvX, gyroInvY;
               private float btnScale = 1.0f, joyScale = 1.0f;
-              private boolean floatJoy, autoRun, haptic = true, adsSlow = true;
+              private boolean floatJoy, autoRun, haptic = false, adsSlow = true;
               private boolean autoShift;
               private SensorManager sm;
               private Sensor gyroSensor, gravSensor;
@@ -949,6 +1109,23 @@ jobs:
 
               // klikniecie myszka w menu
               private int menuPtr = -1;
+              // tryb touchpada w menu + przewijanie dwoma palcami
+              private boolean menuPad, autoMode = true;
+              private boolean tpDragging, tpLong, tpMoving, menuCancelled, scrolling;
+              private long tpDownTime, tpLastTapEnd;
+              private float tpDownX, tpDownY, menuCurY;
+              private int scrollPtr = -1;
+              private float scrollY1, scrollY2, scrollLastAvg, scrollAcc;
+              private final Runnable longPressRun = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (menuPtr < 0 || !menuPad || tpDragging || tpMoving || scrolling || menuCancelled) return;
+                      tpLong = true;
+                      buzz();
+                      mouseDown(MotionEvent.BUTTON_SECONDARY);
+                      postDelayed(() -> mouseUp(MotionEvent.BUTTON_SECONDARY), 60);
+                  }
+              };
               private float menuLastX, menuLastY, menuAccX, menuAccY;
               private int mouseMask = 0;
 
@@ -958,13 +1135,18 @@ jobs:
               private boolean moved;
               private float dragOffX, dragOffY, downX, downY;
 
-              public TouchPad(Context ctx) {
+              public TouchPad(Context ctx, boolean multiplayer) {
                   super(ctx);
                   dp = ctx.getResources().getDisplayMetrics().density;
-                  prefs = ctx.getSharedPreferences("touch", Context.MODE_PRIVATE);
+                  prefs = ctx.getSharedPreferences(multiplayer ? "touch_mp" : "touch_sp", Context.MODE_PRIVATE);
                   pl = ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).getString("lang", "pl").equals("pl");
                   alpha = prefs.getFloat("alpha2", 0.5f);
                   sens = prefs.getFloat("sens2", 1.0f);
+                  engineSens = Math.max(1f, prefs.getFloat("mouse_sens", 5f));
+                  menuPad = prefs.getBoolean("menu_touchpad", false);
+                  autoMode = prefs.getBoolean("auto_mode", true);
+                  iconPaint.setStrokeCap(Paint.Cap.ROUND);
+                  iconPaint.setStrokeJoin(Paint.Join.ROUND);
                   gyroSens = prefs.getFloat("gyro_sens", 1.0f);
                   gyroOn = prefs.getBoolean("gyro_on", false);
                   gyroInvX = prefs.getBoolean("gyro_invx", false);
@@ -973,7 +1155,7 @@ jobs:
                   joyScale = prefs.getFloat("joy_scale", 1.0f);
                   floatJoy = prefs.getBoolean("float_joy", false);
                   autoRun = prefs.getBoolean("auto_run", false);
-                  haptic = prefs.getBoolean("haptic", true);
+                  haptic = prefs.getBoolean("haptic", false);
                   adsSlow = prefs.getBoolean("ads_slow", true);
 
                   sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
@@ -1228,7 +1410,7 @@ jobs:
                   if (Math.abs(pitch) < dead) pitch = 0f;
                   if (yaw == 0f && pitch == 0f) return;
 
-                  float k = 57.29578f * GYRO_COUNTS_PER_DEG * gyroSens * adsK() * dt;
+                  float k = 57.29578f * GYRO_COUNTS_PER_DEG * gyroSens * adsK() * dt * (5f / engineSens);
                   lookRaw(yaw * k, pitch * k);
               }
 
@@ -1287,14 +1469,35 @@ jobs:
 
               // ---------------------------------------------------------------- tryby
 
-              // true = przyciski menu (strzalki, ENTER), dotyk poza nimi to klikniecie myszka w menu gry
-              // false = sterowanie w grze (joystick, ogien, rozgladanie)
+              // MENU HYBRID: krzyzak + OK/BACK; dotyk pozycji menu = bezposredni klik mysza.
+              // GRA: joystick, ogien i rozgladanie.
               public void setMenuMode(boolean m) {
                   if (m == menuMode) return;
                   releaseAll();
                   menuMode = m;
                   updateSensor();
                   invalidate();
+              }
+
+              public boolean isMenuPad() {
+                  return menuPad;
+              }
+
+              public void setMenuPad(boolean v) {
+                  if (v == menuPad) return;
+                  releaseAll();
+                  menuPad = v;
+                  prefs.edit().putBoolean("menu_touchpad", v).apply();
+                  invalidate();
+              }
+
+              public boolean isAutoMode() {
+                  return autoMode;
+              }
+
+              public void setAutoMode(boolean v) {
+                  autoMode = v;
+                  prefs.edit().putBoolean("auto_mode", v).apply();
               }
 
               public void setEditMode(boolean on) {
@@ -1339,31 +1542,33 @@ jobs:
 
                   if (game) {
                       gameBtns.clear();
-                      gameBtns.add(mk(t("OGIEŃ", "FIRE"), K_FIRE, w - 110 * d, h - 130 * d, 58));
-                      gameBtns.add(mk(t("CELUJ", "AIM"), K_MOUSE2, w - 115 * d, h - 245 * d, 34));
-                      gameBtns.add(mk(t("SKOK", "JUMP"), KeyEvent.KEYCODE_SPACE, w - 210 * d, h - 95 * d, 40));
-                      gameBtns.add(mk(t("KUC", "DUCK"), KeyEvent.KEYCODE_C, w - 210 * d, h - 190 * d, 36));
-                      gameBtns.add(mk(t("UŻYJ", "USE"), KeyEvent.KEYCODE_ENTER, w - 305 * d, h - 160 * d, 32));
-                      gameBtns.add(mk(t("PRZEŁ.", "RELOAD"), KeyEvent.KEYCODE_R, w - 310 * d, h - 70 * d, 30));
-                      gameBtns.add(mk(t("BIEG", "RUN"), KeyEvent.KEYCODE_SHIFT_LEFT, 235 * d, h - 55 * d, 30));
-                      gameBtns.add(mk(t("BROŃ+", "WEAP+"), KeyEvent.KEYCODE_RIGHT_BRACKET, 140 * d, h - 280 * d, 32));
-                      gameBtns.add(mk(t("BROŃ−", "WEAP−"), KeyEvent.KEYCODE_LEFT_BRACKET, 55 * d, h - 280 * d, 32));
+                      gameBtns.add(mk("●  " + t("OGIEŃ", "FIRE"), K_FIRE, w - 110 * d, h - 130 * d, 58));
+                      gameBtns.add(mk("◎  " + t("CELUJ", "AIM"), K_MOUSE2, w - 115 * d, h - 245 * d, 34));
+                      gameBtns.add(mk("↑  " + t("SKOK", "JUMP"), KeyEvent.KEYCODE_SPACE, w - 210 * d, h - 95 * d, 40));
+                      gameBtns.add(mk("↓  " + t("KUC", "DUCK"), KeyEvent.KEYCODE_C, w - 210 * d, h - 190 * d, 36));
+                      gameBtns.add(mk("F  " + t("UŻYJ", "USE"), KeyEvent.KEYCODE_F, w - 305 * d, h - 160 * d, 32));
+                      gameBtns.add(mk("↻  " + t("PRZEŁ.", "RELOAD"), KeyEvent.KEYCODE_R, w - 310 * d, h - 70 * d, 30));
+                      gameBtns.add(mk("»  " + t("BIEG", "RUN"), KeyEvent.KEYCODE_SHIFT_LEFT, 235 * d, h - 55 * d, 30));
+                      gameBtns.add(mk("＋  " + t("BROŃ+", "WEAP+"), KeyEvent.KEYCODE_RIGHT_BRACKET, 140 * d, h - 280 * d, 32));
+                      gameBtns.add(mk("－  " + t("BROŃ−", "WEAP−"), KeyEvent.KEYCODE_LEFT_BRACKET, 55 * d, h - 280 * d, 32));
                       gameBtns.add(mk("TAB", KeyEvent.KEYCODE_TAB, 50 * d, 48 * d, 28));
                       gameBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 28));
                       addQuickButtons(gameBtns);
                       addGyroButton(gameBtns);
                   } else {
-                      // czysty profil menu: strzalki + ENTER + ESC
-                      // reszta ekranu = lewy przycisk myszy (wybieranie pozycji w menu gry)
+                      // Hybrydowe menu: krzyzak + zatwierdzanie/cofanie,
+                      // a dotkniecie dowolnej pozycji menu nadal klika ja bezposrednio.
+                      // Rozmiar MEDIUM: wygodne cele dotykowe bez zaslaniania interfejsu.
                       menuBtns.clear();
-                      float pcx = 110 * d;
-                      float pcy = h - 110 * d;
-                      menuBtns.add(mk("↑", KeyEvent.KEYCODE_DPAD_UP, pcx, pcy - 58 * d, 28));
-                      menuBtns.add(mk("↓", KeyEvent.KEYCODE_DPAD_DOWN, pcx, pcy + 58 * d, 28));
-                      menuBtns.add(mk("←", KeyEvent.KEYCODE_DPAD_LEFT, pcx - 58 * d, pcy, 28));
-                      menuBtns.add(mk("→", KeyEvent.KEYCODE_DPAD_RIGHT, pcx + 58 * d, pcy, 28));
-                      menuBtns.add(mk("ENTER", KeyEvent.KEYCODE_ENTER, w - 95 * d, h - 110 * d, 48));
-                      menuBtns.add(mk("ESC", KeyEvent.KEYCODE_ESCAPE, w - 50 * d, 48 * d, 30));
+                      float pcx = 112 * d;
+                      float pcy = h - 112 * d;
+                      float step = 62 * d;
+                      menuBtns.add(mk("▲", KeyEvent.KEYCODE_DPAD_UP, pcx, pcy - step, 32));
+                      menuBtns.add(mk("▼", KeyEvent.KEYCODE_DPAD_DOWN, pcx, pcy + step, 32));
+                      menuBtns.add(mk("◀", KeyEvent.KEYCODE_DPAD_LEFT, pcx - step, pcy, 32));
+                      menuBtns.add(mk("▶", KeyEvent.KEYCODE_DPAD_RIGHT, pcx + step, pcy, 32));
+                      menuBtns.add(mk("OK", KeyEvent.KEYCODE_ENTER, w - 112 * d, h - 112 * d, 42));
+                      menuBtns.add(mk("BACK", KeyEvent.KEYCODE_ESCAPE, w - 52 * d, 52 * d, 32));
                   }
               }
 
@@ -1437,6 +1642,24 @@ jobs:
 
                   if (!ok) buildDefaults(game);
 
+                  // UZYJ/USE ma zawsze wysylac F, takze po wczytaniu starego ukladu.
+                  if (game) {
+                      for (Btn b : list) {
+                          String label = b.label == null ? "" : b.label;
+                          if (label.contains("UŻYJ") || label.contains("USE")) {
+                              b.key = KeyEvent.KEYCODE_F;
+                              b.label = "F  " + t("UŻYJ", "USE");
+                          }
+                      }
+                  }
+
+                  // Wersja 5 wprowadza nowy, sredni uklad HYBRID dla menu.
+                  // Nie ruszamy zapisanych ustawien sterowania podczas gry.
+                  if (!game && ver < 6) {
+                      buildDefaults(false);
+                      saveLayout(false);
+                  }
+
                   if (game && ok) {
                       String j = prefs.getString("pad_joy", null);
                       if (j != null) {
@@ -1456,14 +1679,6 @@ jobs:
                           if (b.key == K_GYRO) hasGyroBtn = true;
                       }
                       if (!hasGyroBtn) addGyroButton(list);
-                      // przycisk UZYJ: domyslnie ENTER (zapisane uklady: tylko nietkniete UZYJ/USE z klawiszem E)
-                      if (ver < 4) {
-                          for (Btn b : list) {
-                              if (b.key == KeyEvent.KEYCODE_E && (b.label.equals("UŻYJ") || b.label.equals("USE"))) {
-                                  b.key = KeyEvent.KEYCODE_ENTER;
-                              }
-                          }
-                      }
                       saveLayout(true);
                   }
               }
@@ -1611,6 +1826,8 @@ jobs:
               }
 
               private void press(Btn b) {
+                  b.pressAt = SystemClock.uptimeMillis();
+                  b.gen++;
                   if (b.key == K_GYRO) {
                       setGyroOn(!gyroOn);
                       return;
@@ -1637,11 +1854,28 @@ jobs:
                   if (isMouse(b.key)) {
                       mouseUp(mouseBit(b.key));
                   } else {
-                      SDLActivity.onNativeKeyUp(b.key);
+                      releaseKey(b);
                       if (b.key == KeyEvent.KEYCODE_ESCAPE && listener != null) {
                           listener.onEsc();
                       }
                   }
+              }
+
+              // Krotkie tapniecie ekranu potrafilo wyslac DOWN i UP w tej samej klatce silnika (30 FPS = 33 ms),
+              // wtedy "+activate" (kbutton) nie zdazal sie zarejestrowac. Klawisz trzymamy wcisniety min. MIN_TAP_MS.
+              private static final long MIN_TAP_MS = 90;
+
+              private void releaseKey(final Btn b) {
+                  long held = SystemClock.uptimeMillis() - b.pressAt;
+                  if (held >= MIN_TAP_MS) {
+                      SDLActivity.onNativeKeyUp(b.key);
+                      return;
+                  }
+                  final int gen = b.gen;
+                  final int key = b.key;
+                  postDelayed(() -> {
+                      if (b.gen == gen) SDLActivity.onNativeKeyUp(key);
+                  }, MIN_TAP_MS - held);
               }
 
               private void setMoveKeys(boolean w, boolean a, boolean s, boolean d) {
@@ -1701,6 +1935,12 @@ jobs:
               // Menu RTCW przesuwa kursor WZGLEDNIE (1 px myszy = 1 jednostka ukladu 640x480, kursor jest
               // przycinany do krawedzi). Dlatego: "dom" w lewy gorny rog, dojazd do punktu dotyku, klik.
               private void menuDown(int id, float x, float y) {
+                  menuCancelled = false;
+                  menuCurY = y;
+                  if (menuPad) {
+                      padDown(id, x, y);
+                      return;
+                  }
                   menuPtr = id;
                   SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, -800f, -600f, true);
                   SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE,
@@ -1713,9 +1953,86 @@ jobs:
                   mouseDown(MotionEvent.BUTTON_PRIMARY);
               }
 
+              // ---- touchpad: palec przesuwa kursor (wzglednie), tap = klik, przytrzymanie = prawy przycisk,
+              //      tap i od razu dotyk + przeciaganie = przeciaganie (suwaki)
+              private void padDown(int id, float x, float y) {
+                  menuPtr = id;
+                  menuLastX = x;
+                  menuLastY = y;
+                  menuAccX = 0;
+                  menuAccY = 0;
+                  tpDownX = x;
+                  tpDownY = y;
+                  tpMoving = false;
+                  tpLong = false;
+                  tpDownTime = SystemClock.uptimeMillis();
+                  tpDragging = tpDownTime - tpLastTapEnd < 300;
+                  if (tpDragging) mouseDown(MotionEvent.BUTTON_PRIMARY);
+                  else postDelayed(longPressRun, 500);
+              }
+
+              private void padUp() {
+                  removeCallbacks(longPressRun);
+                  if (menuCancelled || tpLong) return;
+                  if (tpDragging) {
+                      mouseUp(MotionEvent.BUTTON_PRIMARY);
+                      tpLastTapEnd = 0;
+                      return;
+                  }
+                  long now = SystemClock.uptimeMillis();
+                  if (!tpMoving && now - tpDownTime < 300) {
+                      buzz();
+                      mouseDown(MotionEvent.BUTTON_PRIMARY);
+                      postDelayed(() -> mouseUp(MotionEvent.BUTTON_PRIMARY), 60);
+                      tpLastTapEnd = now;
+                  }
+              }
+
+              // drugi palec w menu = przewijanie listy (kolko myszy)
+              private void startScroll(int id, float y2) {
+                  removeCallbacks(longPressRun);
+                  if (!menuPad || tpDragging) mouseUp(MotionEvent.BUTTON_PRIMARY);
+                  menuCancelled = true;
+                  tpDragging = false;
+                  scrolling = true;
+                  scrollPtr = id;
+                  scrollY1 = menuCurY;
+                  scrollY2 = y2;
+                  scrollLastAvg = (scrollY1 + scrollY2) / 2f;
+                  scrollAcc = 0;
+              }
+
+              private void updateScroll() {
+                  float avg = (scrollY1 + scrollY2) / 2f;
+                  scrollAcc += avg - scrollLastAvg;
+                  scrollLastAvg = avg;
+                  float step = 26 * dp;
+                  while (Math.abs(scrollAcc) >= step) {
+                      float dir = scrollAcc > 0 ? 1f : -1f;
+                      scrollAcc -= dir * step;
+                      SDLActivity.onNativeMouse(0, MotionEvent.ACTION_SCROLL, 0f, dir, false);
+                  }
+              }
+
+              private void endScroll() {
+                  scrolling = false;
+                  scrollPtr = -1;
+                  scrollAcc = 0;
+              }
+
               private void menuMove(float x, float y) {
-                  menuAccX += (x - menuLastX) * 640f / vpW();
-                  menuAccY += (y - menuLastY) * 480f / vpH();
+                  if (menuPad && !tpDragging && !tpMoving) {
+                      float ddx = x - tpDownX, ddy = y - tpDownY;
+                      if (ddx * ddx + ddy * ddy < (8 * dp) * (8 * dp)) return;   // drobne drgniecie palca nie rusza kursora przed tapnieciem
+                      tpMoving = true;
+                      removeCallbacks(longPressRun);
+                      menuLastX = x;
+                      menuLastY = y;
+                      return;
+                  }
+                  float gain = menuPad ? 1.3f : 1f;
+                  menuAccX += (x - menuLastX) * 640f / vpW() * gain;
+                  menuAccY += (y - menuLastY) * 480f / vpH() * gain;
                   menuLastX = x;
                   menuLastY = y;
                   int ix = (int) menuAccX;
@@ -1751,6 +2068,7 @@ jobs:
                   // w menu: kazde dotkniecie poza przyciskami = lewy przycisk myszy
                   if (menuMode) {
                       if (menuPtr < 0) menuDown(id, x, y);
+                      else if (scrollPtr < 0 && id != menuPtr) startScroll(id, y);
                       return true;
                   }
 
@@ -1796,7 +2114,18 @@ jobs:
                   }
 
                   if (menuMode) {
-                      if (id == menuPtr) menuMove(x, y);
+                      if (id == menuPtr) {
+                          menuCurY = y;
+                          if (scrolling) {
+                              scrollY1 = y;
+                              updateScroll();
+                          } else {
+                              menuMove(x, y);
+                          }
+                      } else if (id == scrollPtr) {
+                          scrollY2 = y;
+                          updateScroll();
+                      }
                       return;
                   }
 
@@ -1830,9 +2159,17 @@ jobs:
                       lookPtr = -1;
                   }
 
+                  if (id == scrollPtr) endScroll();
+
                   if (id == menuPtr) {
                       menuPtr = -1;
-                      mouseUp(MotionEvent.BUTTON_PRIMARY);
+                      if (scrolling) {
+                          endScroll();
+                      } else if (menuPad) {
+                          padUp();
+                      } else if (!menuCancelled) {
+                          mouseUp(MotionEvent.BUTTON_PRIMARY);
+                      }
                   }
               }
 
@@ -1854,6 +2191,10 @@ jobs:
                   }
                   movePtr = -1;
                   lookPtr = -1;
+                  removeCallbacks(longPressRun);
+                  scrolling = false;
+                  scrollPtr = -1;
+                  tpDragging = false;
                   if (menuPtr >= 0) {
                       menuPtr = -1;
                       mouseUp(MotionEvent.BUTTON_PRIMARY);
@@ -2000,38 +2341,232 @@ jobs:
                   return (a << 24) | (argb & 0xFFFFFF);
               }
 
+              // ------------------------------------------------------------------ ikony (wektory 24x24)
+
+              private static final java.util.HashMap<String, ArrayList<Object[]>> ICON_CACHE = new java.util.HashMap<>();
+              private static final java.util.regex.Pattern ICON_TOK = java.util.regex.Pattern.compile("[A-Za-z]|-?[0-9]*\\.?[0-9]+");
+
+              private static String iconSrc(String n) {
+                  switch (n) {
+                      case "fire": return "SM12 2V6 M12 18V22 M2 12H6 M18 12H22 M5 5L8 8 M16 16L19 19 M19 5L16 8 M8 16L5 19|FO12 12 3.2";
+                      case "aim": return "SO12 12 8|SM12 2V7 M12 17V22 M2 12H7 M17 12H22|FO12 12 1.6";
+                      case "mouse3": return "SM7 4H17Q18 4 18 5V19Q18 20 17 20H7Q6 20 6 19V5Q6 4 7 4Z M12 4V11 M6 11H18";
+                      case "jump": return "SM5 19L12 12L19 19 M5 11L12 4L19 11";
+                      case "duck": return "SM5 5L12 12L19 5 M5 13L12 20L19 13";
+                      case "use": return "SM9 12V5.5Q9 3.5 10.8 3.5Q12.6 3.5 12.6 5.5V11 M12.6 10.6Q12.6 9.3 14 9.3Q15.4 9.3 15.4 10.6 M15.4 11Q15.4 9.9 16.7 9.9Q18 9.9 18 11.2 M18 11.6Q18 10.8 19 10.9Q20 11 20 12.3V16Q20 20 16 21H11.5Q9.6 21 8.6 19.4L5.3 14.2Q4.7 13.2 5.7 12.7Q6.8 12.2 8.1 13.8L9 15";
+                      case "reload": return "SM20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4C14.6 4 16.9 5.2 18.4 7.2 M19 3V8H14";
+                      case "run": return "SM5 6L11 12L5 18 M12 6L18 12L12 18";
+                      case "next": return "SM8 5L15 12L8 19 M19 5V19";
+                      case "prev": return "SM16 5L9 12L16 19 M5 5V19";
+                      case "tab": return "SM9 7H20 M9 12H20 M9 17H20|FO4.5 7 1.3 O4.5 12 1.3 O4.5 17 1.3";
+                      case "esc": return "SM6 6L18 18 M18 6L6 18";
+                      case "save": return "SM5 3H16L20 7V21H5Z M8 3V8H15V3 M8 21V14H17V21";
+                      case "load": return "SM12 16V4 M7 9L12 4L17 9 M4 20H20";
+                      case "gyro": return "SM9 2H15Q16 2 16 3V13Q16 14 15 14H9Q8 14 8 13V3Q8 2 9 2Z M4 16Q12 24 20 16 M4 12.5V16H7.5 M20 12.5V16H16.5";
+                      case "up": return "FM12 5L20 17H4Z";
+                      case "down": return "FM12 19L20 7H4Z";
+                      case "left": return "FM5 12L17 4V20Z";
+                      case "right": return "FM19 12L7 4V20Z";
+                      case "ok": return "SM4 13L9.5 18.5L20 6";
+                      case "back": return "SM9 6L3 12L9 18 M3 12H15Q21 12 21 18";
+                      default: return null;
+                  }
+              }
+
+              // mini-parser sciezek: M L H V C Q Z (bezwzglednie) + O cx cy r (kolo)
+              private static Path parseIconPath(String d) {
+                  Path p = new Path();
+                  java.util.regex.Matcher m = ICON_TOK.matcher(d);
+                  ArrayList<String> tk = new ArrayList<>();
+                  while (m.find()) tk.add(m.group());
+                  char cmd = 'M';
+                  int i = 0;
+                  float cx = 0, cy = 0;
+                  float[] a = new float[6];
+                  while (i < tk.size()) {
+                      String s = tk.get(i);
+                      if (Character.isLetter(s.charAt(0))) {
+                          cmd = s.charAt(0);
+                          i++;
+                          if (cmd == 'Z') p.close();
+                          continue;
+                      }
+                      int need;
+                      switch (cmd) {
+                          case 'C': need = 6; break;
+                          case 'Q': need = 4; break;
+                          case 'H': case 'V': need = 1; break;
+                          case 'O': need = 3; break;
+                          default: need = 2; break;
+                      }
+                      if (i + need > tk.size()) break;
+                      for (int k = 0; k < need; k++) a[k] = Float.parseFloat(tk.get(i + k));
+                      i += need;
+                      switch (cmd) {
+                          case 'M': p.moveTo(a[0], a[1]); cx = a[0]; cy = a[1]; cmd = 'L'; break;
+                          case 'L': p.lineTo(a[0], a[1]); cx = a[0]; cy = a[1]; break;
+                          case 'H': p.lineTo(a[0], cy); cx = a[0]; break;
+                          case 'V': p.lineTo(cx, a[0]); cy = a[0]; break;
+                          case 'C': p.cubicTo(a[0], a[1], a[2], a[3], a[4], a[5]); cx = a[4]; cy = a[5]; break;
+                          case 'Q': p.quadTo(a[0], a[1], a[2], a[3]); cx = a[2]; cy = a[3]; break;
+                          case 'O': p.addCircle(a[0], a[1], a[2], Path.Direction.CW); break;
+                          default: break;
+                      }
+                  }
+                  return p;
+              }
+
+              private static ArrayList<Object[]> iconOf(String n) {
+                  ArrayList<Object[]> l = ICON_CACHE.get(n);
+                  if (l != null) return l;
+                  l = new ArrayList<>();
+                  String s = iconSrc(n);
+                  if (s != null) {
+                      for (String seg : s.split("\\|")) {
+                          if (seg.length() < 2) continue;
+                          l.add(new Object[] { seg.charAt(0) == 'F', parseIconPath(seg.substring(1)) });
+                      }
+                  }
+                  ICON_CACHE.put(n, l);
+                  return l;
+              }
+
+              // ikona przycisku wynika z kodu klawisza (domyslne przyciski maja etykiete "x  NAZWA" - dwie spacje)
+              private static String iconFor(Btn b) {
+                  String lb = b.label == null ? "" : b.label;
+                  boolean def = lb.contains("  ");
+                  switch (b.key) {
+                      case K_FIRE: return "fire";
+                      case K_MOUSE2: return "aim";
+                      case K_MOUSE3: return "mouse3";
+                      case K_GYRO:
+                      case K_GYRO_HOLD: return "gyro";
+                      case KeyEvent.KEYCODE_DPAD_UP: return "up";
+                      case KeyEvent.KEYCODE_DPAD_DOWN: return "down";
+                      case KeyEvent.KEYCODE_DPAD_LEFT: return "left";
+                      case KeyEvent.KEYCODE_DPAD_RIGHT: return "right";
+                      case KeyEvent.KEYCODE_ENTER: return lb.equals("OK") ? "ok" : null;
+                      case KeyEvent.KEYCODE_ESCAPE: return lb.equals("BACK") ? "back" : "esc";
+                      case KeyEvent.KEYCODE_TAB: return "tab";
+                      case KeyEvent.KEYCODE_F5: return lb.equals("QSAVE") ? "save" : null;
+                      case KeyEvent.KEYCODE_F9: return lb.equals("QLOAD") ? "load" : null;
+                      case KeyEvent.KEYCODE_SPACE: return def ? "jump" : null;
+                      case KeyEvent.KEYCODE_C: return def ? "duck" : null;
+                      case KeyEvent.KEYCODE_F: return def ? "use" : null;
+                      case KeyEvent.KEYCODE_R: return def ? "reload" : null;
+                      case KeyEvent.KEYCODE_SHIFT_LEFT: return def ? "run" : null;
+                      case KeyEvent.KEYCODE_RIGHT_BRACKET: return def ? "next" : null;
+                      case KeyEvent.KEYCODE_LEFT_BRACKET: return def ? "prev" : null;
+                      default: return null;
+                  }
+              }
+
+              private static String captionFor(Btn b, String icon) {
+                  if (icon.equals("up") || icon.equals("down") || icon.equals("left") || icon.equals("right")
+                      || icon.equals("ok") || icon.equals("back")) return "";
+                  String lb = b.label == null ? "" : b.label;
+                  int i = lb.indexOf("  ");
+                  return i >= 0 ? lb.substring(i + 2).trim() : lb;
+              }
+
+              private void drawIcon(Canvas c, String name, float cx, float cy, float size, int color) {
+                  float sc = size / 24f;
+                  float sw = Math.max(1.4f * dp, size * (2.0f / 24f));
+                  c.save();
+                  c.translate(cx - size / 2f, cy - size / 2f);
+                  c.scale(sc, sc);
+                  for (Object[] o : iconOf(name)) {
+                      boolean f = (Boolean) o[0];
+                      iconPaint.setStyle(f ? Paint.Style.FILL : Paint.Style.STROKE);
+                      iconPaint.setStrokeWidth(sw / sc);
+                      iconPaint.setColor(color);
+                      c.drawPath((Path) o[1], iconPaint);
+                  }
+                  c.restore();
+              }
+
               private void drawBtn(Canvas c, Btn b, boolean pressed, boolean edit) {
-                  int col;
-                  if (edit) {
-                      col = (b == dragBtn) ? 0xAAFFFF00 : 0x55FFFFFF;
-                  } else if (b.key == K_FIRE) {
-                      col = pressed ? 0xCCFF2222 : 0x88CC3333;
-                  } else if (b.key == K_GYRO || b.key == K_GYRO_HOLD) {
-                      col = pressed ? 0xCC22CC55 : 0x55FFFFFF;
-                  } else {
-                      col = pressed ? 0x99FF4444 : 0x55FFFFFF;
+                  final float r = b.r;
+                  final boolean fire = b.key == K_FIRE;
+                  if (b.body == null || b.bodyR != r || b.bodyFire != fire) {
+                      int c0 = fire ? 0xFF5E211A : 0xFF2E2C26;
+                      int c1 = fire ? 0xFF1F0B09 : 0xFF0E0D0B;
+                      b.body = new RadialGradient(0f, -r * 0.35f, r * 1.25f, c0, c1, Shader.TileMode.CLAMP);
+                      b.bodyR = r;
+                      b.bodyFire = fire;
                   }
+                  c.save();
+                  c.translate(b.cx, b.cy);
+
+                  // korpus: ciemny metal z delikatnym polyskiem u gory
                   fill.setStyle(Paint.Style.FILL);
-                  fill.setColor(edit ? col : fade(col));
-                  c.drawCircle(b.cx, b.cy, b.r, fill);
-
-                  if (!edit) {
-                      ring.setColor(fade(0x88FFFFFF));
-                      c.drawCircle(b.cx, b.cy, b.r, ring);
+                  fill.setShader(b.body);
+                  fill.setAlpha(edit ? 235 : Math.min(255, (int) (235 * alpha * 2f)));
+                  c.drawCircle(0, 0, r, fill);
+                  fill.setShader(null);
+                  if (pressed && !edit) {
+                      fill.setColor(fade(0x66FF7A3C));
+                      c.drawCircle(0, 0, r, fill);
                   }
 
-                  int len = Math.max(1, b.label.length());
-                  text.setTextSize(Math.min(b.r * 0.5f, 2.2f * b.r / len));
-                  text.setColor(edit ? 0xFFFFFFFF : fade(0xFFFFFFFF));
-                  c.drawText(b.label, b.cx, b.cy + text.getTextSize() / 3, text);
+                  // mosiezna obrecz + wewnetrzna cienka obrecz + znaczniki tarczy
+                  float rw = Math.max(1.8f * dp, r * 0.07f);
+                  ring.setStyle(Paint.Style.STROKE);
+                  ring.setStrokeWidth(rw);
+                  ring.setColor(edit ? 0xFFFFCC66 : fade(pressed ? 0xFFFFC96B : 0xFF9C7B4A));
+                  c.drawCircle(0, 0, r - rw / 2f, ring);
+                  ring.setStrokeWidth(Math.max(1f * dp, r * 0.022f));
+                  ring.setColor(edit ? 0xAAFFFFFF : fade(0x55E8DFC8));
+                  c.drawCircle(0, 0, r * 0.8f, ring);
+                  ring.setStrokeWidth(Math.max(1.4f * dp, r * 0.045f));
+                  ring.setColor(edit ? 0xFFFFCC66 : fade(pressed ? 0xFFFFC96B : 0xFFB8935A));
+                  float t0 = r * 0.80f, t1 = r * 0.91f;
+                  c.drawLine(0, -t0, 0, -t1, ring);
+                  c.drawLine(0, t0, 0, t1, ring);
+                  c.drawLine(-t0, 0, -t1, 0, ring);
+                  c.drawLine(t0, 0, t1, 0, ring);
 
-                  if (edit) c.drawCircle(b.cx, b.cy, b.r, editRing);
+                  // zawartosc: ikona + podpis albo sam tekst
+                  String ic = iconFor(b);
+                  int fg = fire ? 0xFFFF9A80 : 0xFFE8DFC8;
+                  if (b.key == K_GYRO && gyroOn) fg = 0xFF7BE08C;
+                  if (pressed) fg = 0xFFFFD98A;
+                  int fgc = edit ? 0xFFFFFFFF : fade(fg);
+                  if (ic != null) {
+                      String cap = captionFor(b, ic);
+                      if (cap.isEmpty()) {
+                          drawIcon(c, ic, 0, 0, r * 1.0f, fgc);
+                      } else {
+                          drawIcon(c, ic, 0, -r * 0.14f, r * 0.9f, fgc);
+                          text.setTextSize(Math.min(r * 0.27f, 1.7f * r / cap.length()));
+                          text.setColor(edit ? 0xFFFFFFFF : fade(0xFFC9BFA5));
+                          c.drawText(cap, 0, r * 0.66f, text);
+                      }
+                  } else {
+                      int len = Math.max(1, b.label.length());
+                      text.setTextSize(Math.min(r * 0.43f, 2.0f * r / len));
+                      text.setColor(edit ? 0xFFFFFFFF : fade(0xFFE8E1D2));
+                      c.drawText(b.label, 0, text.getTextSize() / 3, text);
+                  }
+
+                  if (edit) c.drawCircle(0, 0, r, editRing);
 
                   if (edit && b.toggle) {
-                      text.setTextSize(Math.max(10 * dp, b.r * 0.35f));
+                      text.setTextSize(Math.max(10 * dp, r * 0.35f));
                       text.setColor(0xFFFFFF00);
-                      c.drawText("T", b.cx + b.r * 0.62f, b.cy - b.r * 0.45f, text);
+                      c.drawText("T", r * 0.62f, -r * 0.45f, text);
                   }
+                  c.restore();
+              }
+
+              private void tri(Canvas c, float x, float y, float dx, float dy, float s) {
+                  Path p = new Path();
+                  float px = -dy, py = dx;
+                  p.moveTo(x + dx * s, y + dy * s);
+                  p.lineTo(x - dx * s * 0.4f + px * s * 0.8f, y - dy * s * 0.4f + py * s * 0.8f);
+                  p.lineTo(x - dx * s * 0.4f - px * s * 0.8f, y - dy * s * 0.4f - py * s * 0.8f);
+                  p.close();
+                  c.drawPath(p, fill);
               }
 
               private void drawStick(Canvas c, boolean edit) {
@@ -2043,21 +2578,43 @@ jobs:
                   if (edit) {
                       c.drawCircle(joyCx, joyCy, joyR, editRing);
                   } else {
-                      basePaint.setColor(fade(0x66AAAAAA));
+                      fill.setStyle(Paint.Style.FILL);
+                      fill.setColor(fade(0x66100F0C));
+                      c.drawCircle(joyCx, joyCy, joyR, fill);
+                      basePaint.setStrokeWidth(2.5f * dp);
+                      basePaint.setColor(fade(0xCC9C7B4A));
                       c.drawCircle(joyCx, joyCy, joyR, basePaint);
-                      ring.setColor(fade(0x88FFFFFF));
-                      c.drawCircle(joyCx, joyCy, joyR * 0.35f, ring);
+                      ring.setStyle(Paint.Style.STROKE);
+                      ring.setStrokeWidth(1.2f * dp);
+                      ring.setColor(fade(0x55E8DFC8));
+                      c.drawCircle(joyCx, joyCy, joyR * 0.62f, ring);
+                      fill.setColor(fade(0xAAB8935A));
+                      float ar = joyR * 0.82f;
+                      float as = Math.max(5 * dp, joyR * 0.08f);
+                      tri(c, joyCx, joyCy - ar, 0, -1, as);
+                      tri(c, joyCx, joyCy + ar, 0, 1, as);
+                      tri(c, joyCx - ar, joyCy, -1, 0, as);
+                      tri(c, joyCx + ar, joyCy, 1, 0, as);
                   }
 
                   fill.setStyle(Paint.Style.FILL);
-                  fill.setColor(edit ? 0x66FFFFFF : fade(act ? 0x88FFFFFF : 0x44FFFFFF));
+                  fill.setColor(edit ? 0x66FFFFFF : fade(act ? 0xEE6B5A3A : 0xCC3A342A));
                   c.drawCircle(kx, ky, kr, fill);
+                  if (!edit) {
+                      ring.setStyle(Paint.Style.STROKE);
+                      ring.setStrokeWidth(2f * dp);
+                      ring.setColor(fade(act ? 0xFFFFC96B : 0xFFB8935A));
+                      c.drawCircle(kx, ky, kr, ring);
+                      fill.setColor(fade(act ? 0xFFFFD98A : 0x88B8935A));
+                      c.drawCircle(kx, ky, kr * 0.22f, fill);
+                  }
                   if (edit) {
                       text.setTextSize(12 * dp);
                       text.setColor(0xFFFFFFFF);
                       c.drawText("STICK", joyCx, joyCy + text.getTextSize() / 3, text);
                   }
               }
+
 
               @Override
               protected void onDraw(Canvas c) {
@@ -2102,6 +2659,12 @@ jobs:
           import android.view.Gravity;
           import android.graphics.Color;
           import android.graphics.Typeface;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.graphics.LinearGradient;
+          import android.graphics.Shader;
           import android.graphics.drawable.GradientDrawable;
           import android.view.View;
           import android.view.ViewGroup;
@@ -2131,13 +2694,15 @@ jobs:
               // Obie wartosci MUSZA byc identyczne - inaczej obraz laduje w rogu (viewport != powierzchnia).
               SharedPreferences sp;
               boolean pl;
-              Spinner spMode, spRes, spGfx;
+              Spinner spMode, spRes, spGfx, spTheme;
               EditText etFov, etArgs, etName, etW, etH;
-              CheckBox cbTouch, cbNative, cbKeepAr;
+              CheckBox cbTouch, cbNative, cbKeepAr, cbHaptic;
               SeekBar sbLook, sbGyro;
-              SharedPreferences tp;   // ustawienia sterowania dotykowego (te same co w OPCJACH w grze)
+              SharedPreferences tp;   // osobne preferencje dotyku dla SP i MP
               LinearLayout box, customRow;
-              TextView status;
+              TextView status, modeHint, launcherTitle;
+              Button launchButton, serverButton;
+              BannerArt banner;
               volatile int copiedCount = 0;
 
               String t(String a, String b) { return pl ? a : b; }
@@ -2147,52 +2712,124 @@ jobs:
                   super.onCreate(s);
                   sp = getSharedPreferences("launcher", 0);
                   pl = sp.getString("lang", "pl").equals("pl");
-                  ScrollView sv = new ScrollView(this);
-                  box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL); box.setPadding(40, 40, 40, 40);
-                  sv.addView(box); setContentView(sv);
+                  seedTouchProfiles();
+                  // Jednorazowa migracja: domyslnie rozciagamy render do pelnego ekranu.
+                  if (sp.getInt("launcher_ui_version", 0) < 4) {
+                      sp.edit().putBoolean("keepAr", false).putInt("launcher_ui_version", 4).apply();
+                      getSharedPreferences("touch", 0).edit().putBoolean("haptic", false).apply();
+                      getSharedPreferences("touch_sp", 0).edit().putBoolean("haptic", false).apply();
+                      getSharedPreferences("touch_mp", 0).edit().putBoolean("haptic", false).apply();
+                  }
 
-                  TextView title = new TextView(this);
-                  title.setText("RETURN TO CASTLE WOLFENSTEIN");
-                  title.setTextSize(21);
-                  title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
-                  title.setTextColor(Color.rgb(226, 173, 88));
-                  title.setPadding(0, 8, 0, 2);
-                  box.addView(title);
+                  ScrollView sv = new ScrollView(this);
+                  sv.setFillViewport(true);
+                  sv.setBackgroundColor(Color.rgb(7, 11, 16));
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(18), dp(18), dp(18), dp(30));
+                  box.setBackgroundColor(Color.rgb(7, 11, 16));
+                  sv.addView(box, new ScrollView.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(sv);
+
+                  // Autorska ilustracja zamku, mgly i ksiezyca rysowana w Canvasie,
+                  // wiec launcher nie wymaga pobierania dodatkowych obrazkow.
+                  banner = new BannerArt(this);
+                  box.addView(banner, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(176)));
+
+                  TextView pre = new TextView(this);
+                  pre.setText("R E T U R N   T O");
+                  pre.setTag("title-pre");
+                  pre.setTextSize(12);
+                  pre.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                  pre.setPadding(dp(2), dp(14), dp(2), 0);
+                  box.addView(pre);
+
+                  launcherTitle = new TextView(this);
+                  launcherTitle.setText("CASTLE WOLFENSTEIN");
+                  launcherTitle.setTextSize(25);
+                  launcherTitle.setMaxLines(2);
+                  launcherTitle.setTypeface(Typeface.create("serif", Typeface.BOLD));
+                  launcherTitle.setTextColor(Color.rgb(240, 218, 174));
+                  launcherTitle.setPadding(dp(2), 0, dp(2), dp(2));
+                  launcherTitle.setLetterSpacing(0.04f);
+                  launcherTitle.setShadowLayer(dp(5), 0, dp(2), 0xFF5A0D0A);
+                  box.addView(launcherTitle);
 
                   TextView subtitle = new TextView(this);
-                  subtitle.setText("ANDROID FIELD TERMINAL  //  SINGLEPLAYER • MULTIPLAYER");
+                  subtitle.setText("ANDROID PORT  •  iortcw  •  SINGLEPLAYER / MULTIPLAYER");
                   subtitle.setTextSize(10);
-                  subtitle.setTextColor(Color.rgb(157, 164, 158));
-                  subtitle.setPadding(0, 0, 0, 22);
+                  subtitle.setTypeface(Typeface.create("monospace", Typeface.NORMAL));
+                  subtitle.setTextColor(Color.rgb(160, 149, 127));
+                  subtitle.setPadding(dp(2), dp(2), dp(2), dp(16));
+                  subtitle.setLetterSpacing(0.05f);
                   box.addView(subtitle);
 
+
                   Button bl = new Button(this);
-                  bl.setText(pl ? "Language: PL  →  EN" : "Język: EN  →  PL");
+                  bl.setText(pl ? "◎  JĘZYK: POLSKI  /  ENGLISH" : "◎  LANGUAGE: ENGLISH  /  POLSKI");
                   bl.setOnClickListener(v -> { sp.edit().putString("lang", pl ? "en" : "pl").apply(); recreate(); });
                   box.addView(bl);
 
+                  label(t("WYGLĄD LAUNCHERA", "LAUNCHER APPEARANCE"));
+                  spTheme = spin(new String[] {
+                      t("WOLFENSTEIN — krew i mosiądz", "WOLFENSTEIN — blood & brass"),
+                      t("FIELD OPS — oliwka i piasek", "FIELD OPS — olive & sand"),
+                      t("STEEL — stal i lodowy błękit", "STEEL — steel & ice blue"),
+                      t("CLASSIC — grafit i wojskowa zieleń", "CLASSIC — graphite & field green")
+                  }, "launcher_theme");
+                  TextView themeHint = new TextView(this);
+                  themeHint.setText(t("Motyw zmienia kolory paneli, przycisków i akcentów. Wybór zostaje zapamiętany.",
+                                      "Changes panel, button and accent colors. Your choice is saved."));
+                  themeHint.setTextSize(11);
+                  themeHint.setTextColor(Color.rgb(143, 151, 158));
+                  themeHint.setPadding(dp(6), dp(3), dp(6), dp(8));
+                  box.addView(themeHint);
+
+                  label(t("BAZA DANYCH GRY", "GAME DATA"));
                   TextView info = new TextView(this);
-                  info.setText(t("Pliki gry (pk3) wrzuć do:\n", "Put game files (pk3) into:\n") + base() + "/main");
+                  info.setText(t("Pliki gry PK3 umieść w folderze:\n", "Place the game PK3 files in:\n") + base() + "/main");
+                  info.setTextSize(12);
+                  info.setPadding(dp(14), dp(12), dp(14), dp(12));
+                  info.setBackground(panel(themePanel(), themeBorder()));
                   box.addView(info);
+
                   Button imp = new Button(this);
-                  imp.setText(t("Importuj pk3 z folderu…", "Import pk3 from folder…"));
+                  imp.setText(t("▣  IMPORTUJ PLIKI PK3 Z FOLDERU…", "▣  IMPORT PK3 FILES FROM FOLDER…"));
                   imp.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1));
                   box.addView(imp);
+
                   status = new TextView(this);
                   status.setText("");
-                  status.setPadding(0, 10, 0, 10);
+                  status.setTextSize(11);
+                  status.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  status.setBackground(panel(themePanelDeep(), themeBorder()));
                   box.addView(status);
 
+                  label(t("KONFIGURACJA ROZGRYWKI", "GAME SETUP"));
                   label(t("Tryb gry", "Game mode"));
-                  spMode = spin(new String[] { t("Jeden gracz (SP)", "Singleplayer (SP)"), "Multiplayer (MP)" }, "mode");
+                  spMode = spin(new String[] { t("☠  KAMPANIA — SINGLEPLAYER", "☠  CAMPAIGN — SINGLEPLAYER"), "⚔  MULTIPLAYER — SIEĆ" }, "mode");
+                  modeHint = new TextView(this);
+                  modeHint.setText(t("SINGLEPLAYER: kampania i zapis postępu. MULTIPLAYER: rozgrywka sieciowa i nick gracza.", "SINGLEPLAYER: campaign and saved progress. MULTIPLAYER: online play and player name."));
+                  modeHint.setTextColor(Color.rgb(143, 151, 158));
+                  modeHint.setTextSize(11);
+                  modeHint.setPadding(dp(8), dp(6), dp(8), dp(8));
+                  box.addView(modeHint);
                   label(t("Nick gracza (multiplayer)", "Player name (multiplayer)"));
                   etName = edit(t("np. Szeregowy", "e.g. Private"), "pname", false);
                   etName.setFilters(new InputFilter[] { new InputFilter.LengthFilter(31) });
-                  label(t("Rozdzielczość (skalowanie obrazu)", "Resolution (image scaling)"));
+                  serverButton = new Button(this);
+                  serverButton.setText(t("⚔  CENTRUM SERWERÓW MP", "⚔  MULTIPLAYER SERVER HUB"));
+                  serverButton.setOnClickListener(v -> serverHub());
+                  box.addView(serverButton);
+
+                  label(t("OBRAZ I WYDAJNOŚĆ", "DISPLAY & PERFORMANCE"));
+                  label(t("Rozdzielczość renderowania", "Render resolution"));
                   spRes = spin(resItems(), "res");
                   customRow = new LinearLayout(this);
                   customRow.setOrientation(LinearLayout.HORIZONTAL);
+                  customRow.setGravity(Gravity.CENTER_VERTICAL);
                   TextView wl = new TextView(this);
                   wl.setText("W: ");
                   etW = new EditText(this);
@@ -2210,7 +2847,7 @@ jobs:
                   customRow.addView(hl);
                   customRow.addView(etH);
                   box.addView(customRow);
-                  cbKeepAr = check(t("Zachowaj proporcje (czarne pasy przy własnej rozdzielczości)", "Keep aspect ratio (black bars with custom resolutions)"), "keepAr", true);
+                  cbKeepAr = check(t("Zachowaj proporcje obrazu (czarne pasy)", "Keep image aspect ratio (black bars)"), "keepAr", false);
                   spRes.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                       @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                           customRow.setVisibility(pos == 4 ? View.VISIBLE : View.GONE);
@@ -2218,76 +2855,515 @@ jobs:
                       @Override public void onNothingSelected(AdapterView<?> p) { }
                   });
                   customRow.setVisibility(spRes.getSelectedItemPosition() == 4 ? View.VISIBLE : View.GONE);
-                  label(t("Jakość grafiki", "Graphics quality"));
-                  spGfx = spin(new String[] { t("Niska", "Low"), t("Średnia", "Medium"), t("Wysoka", "High") }, "gfx");
+                  label(t("PROFIL WYDAJNOŚCI", "PERFORMANCE PROFILE"));
+                  spGfx = spin(new String[] {
+                      t("Oszczędny — niski detal / limit 30 FPS", "Power saver — low detail / 30 FPS cap"),
+                      t("Zrównoważony — średni detal / limit 45 FPS", "Balanced — medium detail / 45 FPS cap"),
+                      t("Jakość — wysoki detal / limit 60 FPS", "Quality — high detail / 60 FPS cap")
+                  }, "gfx");
                   label("FOV");
                   etFov = edit("90", "fov", true);
-                  tp = getSharedPreferences("touch", 0);
-                  sbLook = slider(t("Czułość rozglądania (dotyk)", "Look sensitivity (touch)"), 40,
-                      Math.round((tp.getFloat("sens2", 1.0f) - 0.25f) * 20), p -> 0.25f + p / 20f);
+
+                  label(t("STEROWANIE", "CONTROLS"));
+                  tp = getSharedPreferences(spMode.getSelectedItemPosition() == 1 ? "touch_mp" : "touch_sp", 0);
+                  sbLook = slider(t("Czułość myszy (sensitivity)", "Mouse sensitivity"), 38,
+                      Math.round((tp.getFloat("mouse_sens", 5.0f) - 1.0f) * 2f), p -> 1.0 + p * 0.5);
+                  TextView mouseHint = new TextView(this);
+                  mouseHint.setText(t("To cvar „sensitivity” silnika (domyślnie 5.0), czyli ta sama czułość co w grze w Ustawienia → Sterowanie. Działa na rozglądanie palcem i myszą. Żyroskop ma własny suwak i nie zależy od tej wartości.",
+                                      "This is the engine “sensitivity” cvar (default 5.0), same as in-game Setup → Controls. It applies to touch look and a real mouse. The gyroscope has its own slider and is independent of it."));
+                  mouseHint.setTextSize(11);
+                  mouseHint.setTextColor(Color.rgb(143, 151, 158));
+                  mouseHint.setPadding(dp(6), dp(2), dp(6), dp(3));
+                  box.addView(mouseHint);
                   sbGyro = slider(t("Czułość żyroskopu", "Gyro sensitivity"), 49,
                       Math.round((tp.getFloat("gyro_sens", 1.0f) - 0.1f) * 10), p -> 0.1f + p / 10f);
+                  TextView useHint = new TextView(this);
+                  useHint.setText(t("UŻYJ / AKTYWUJ w grze: klawisz F (bind „+activate” wpisywany do rtcw_android.cfg przy każdym starcie). ENTER pozostaje klawiszem zatwierdzania w menu gry.",
+                                    "In-game USE / ACTIVATE: the F key (the “+activate” bind is written to rtcw_android.cfg on every launch). ENTER remains the confirmation key for game menus."));
+                  useHint.setTextSize(11);
+                  useHint.setTextColor(Color.rgb(143, 151, 158));
+                  useHint.setPadding(dp(6), dp(2), dp(6), dp(3));
+                  box.addView(useHint);
                   cbTouch = check(t("Sterowanie dotykowe", "Touch controls"), "touch", true);
-                  cbNative = check(t("MP: natywne moduły gry (szybciej, nie na serwerach pure)", "MP: native game modules (faster, not for pure servers)"), "native", false);
+                  TextView profileHint = new TextView(this);
+                  profileHint.setText(t("Układ menu, przyciski i czułość są zapisywane osobno dla kampanii i multiplayera. Wybierz tryb u góry, aby edytować jego profil.", "Menu layout, buttons and sensitivity are saved separately for campaign and multiplayer. Choose the mode above to edit its profile."));
+                  profileHint.setTextSize(11);
+                  profileHint.setTextColor(Color.rgb(143, 151, 158));
+                  box.addView(profileHint);
+                  cbHaptic = check(t("Wibracje przycisków (domyślnie wyłączone)", "Button vibration (off by default)"), "haptic", false);
+                  cbHaptic.setChecked(tp.getBoolean("haptic", false));
+                  cbNative = check(t("MP: natywne moduły gry (szybciej, nie na serwerach pure)", "MP: native game modules (faster, not on pure servers)"), "native", false);
+
+                  label(t("DODATKOWE USTAWIENIA", "ADVANCED"));
                   label(t("Dodatkowe argumenty (np. +map mp_base)", "Extra arguments (e.g. +map mp_base)"));
                   etArgs = edit("", "args", false);
 
                   Button cfgBtn = new Button(this);
-                  cfgBtn.setText(t("Edytor cfg (wolfconfig, autoexec…)", "Config editor (wolfconfig, autoexec…)"));
+                  cfgBtn.setText(t("⚙  EDYTOR CFG (WOLFCONFIG / AUTOEXEC)", "⚙  CONFIG EDITOR (WOLFCONFIG / AUTOEXEC)"));
                   cfgBtn.setOnClickListener(v -> cfgMenu());
                   box.addView(cfgBtn);
 
-                  Button go = new Button(this);
-                  go.setText(t("START", "START")); go.setTextSize(20);
-                  go.setOnClickListener(v -> start());
-                  box.addView(go);
+                  launchButton = new Button(this);
+                  launchButton.setTag("primary");
+                  launchButton.setText(t("▶  URUCHOM GRĘ", "▶  LAUNCH GAME"));
+                  launchButton.setTextSize(18);
+                  launchButton.setOnClickListener(v -> start());
+                  box.addView(launchButton);
+
+                  Button saves = new Button(this);
+                  saves.setText(t("▣  MENEDŻER ZAPISÓW I KOPII ZAPASOWYCH", "▣  SAVE MANAGER & BACKUPS"));
+                  saves.setOnClickListener(v -> saveManager());
+                  box.addView(saves);
 
                   Button lg = new Button(this);
-                  lg.setText(t("Pokaż log (po awarii)", "Show log (after crash)"));
+                  lg.setText(t("▤  POKAŻ LOG (PO AWARII)", "▤  SHOW LOG (AFTER CRASH)"));
                   lg.setOnClickListener(v -> showLog());
                   box.addView(lg);
 
                   TextView hint = new TextView(this);
-                  hint.setText(t("Obraz jest renderowany w wybranej rozdzielczości i skalowany na cały ekran (niższa = więcej FPS). Zmiany w wolfconfig*.cfg są nadpisywane przy wyjściu z gry – trwałe ustawienia wpisuj do autoexec.cfg. W grze: pasek u góry – GRA/MENU, KLAWIATURA, OPCJE, UKŁAD.",
-                                 "The image is rendered at the chosen resolution and scaled to the full screen (lower = more FPS). Edits to wolfconfig*.cfg are overwritten when you quit the game – put permanent settings into autoexec.cfg. In game: top bar – PLAY/MENU, KEYBOARD, OPTIONS, LAYOUT."));
-                  hint.setPadding(0, 30, 0, 0);
+                  hint.setText(t("640 × 480 oznacza niski bufor renderowania rozciągany sprzętowo na cały ekran. Profile wydajności zmieniają detale i limit FPS; nie przełączają backendu OpenGL. Odznacz „Zachowaj proporcje”, aby nie dodawać czarnych pasów. Trwałe ustawienia wpisuj do autoexec.cfg.",
+                                 "640 × 480 uses a low-resolution render buffer scaled by Android to fill the screen. Performance profiles change detail and the FPS cap; they do not switch the OpenGL backend. Leave “Keep image aspect ratio” unchecked to avoid black bars. Put permanent settings in autoexec.cfg."));
+                  hint.setTextSize(11);
+                  hint.setTextColor(Color.rgb(144, 158, 168));
+                  hint.setPadding(dp(3), dp(18), dp(3), dp(8));
                   box.addView(hint);
 
-                  // Warstwa wizualna launchera: nie zmienia logiki ani listenerow kontrolek.
-                  getWindow().setStatusBarColor(Color.rgb(10, 13, 14));
-                  getWindow().setNavigationBarColor(Color.rgb(10, 13, 14));
-                  styleLauncher(box);
+                  getWindow().setStatusBarColor(Color.rgb(7, 11, 16));
+                  getWindow().setNavigationBarColor(Color.rgb(7, 11, 16));
+                  getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  applyLauncherTheme();
+                  spTheme.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                          sp.edit().putInt("launcher_theme", position).apply();
+                          applyLauncherTheme();
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> parent) { }
+                  });
+                  spMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                          applyModeTheme();
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> parent) { }
+                  });
               }
 
-              GradientDrawable panel(int color, int stroke) {
-                  GradientDrawable d = new GradientDrawable();
-                  d.setColor(color);
-                  d.setCornerRadius(12 * getResources().getDisplayMetrics().density);
-                  d.setStroke(Math.max(1, (int)(getResources().getDisplayMetrics().density)), stroke);
-                  return d;
+              private void seedTouchProfiles() {
+                  SharedPreferences legacy = getSharedPreferences("touch", MODE_PRIVATE);
+                  java.util.Map<String, ?> values = legacy.getAll();
+                  String[] names = { "touch_sp", "touch_mp" };
+                  for (String name : names) {
+                      SharedPreferences target = getSharedPreferences(name, MODE_PRIVATE);
+                      if (!target.getAll().isEmpty()) continue;
+                      SharedPreferences.Editor e = target.edit();
+                      for (java.util.Map.Entry<String, ?> entry : values.entrySet()) {
+                          Object v = entry.getValue();
+                          String k = entry.getKey();
+                          if (v instanceof Boolean) e.putBoolean(k, (Boolean) v);
+                          else if (v instanceof Integer) e.putInt(k, (Integer) v);
+                          else if (v instanceof Long) e.putLong(k, (Long) v);
+                          else if (v instanceof Float) e.putFloat(k, (Float) v);
+                          else if (v instanceof String) e.putString(k, (String) v);
+                          else if (v instanceof java.util.Set) {
+                              @SuppressWarnings("unchecked") java.util.Set<String> set = new java.util.HashSet<>((java.util.Set<String>) v);
+                              e.putStringSet(k, set);
+                          }
+                      }
+                      e.apply();
+                  }
+              }
+
+              private int themeIndex() {
+                  return spTheme != null ? Math.max(0, Math.min(3, spTheme.getSelectedItemPosition()))
+                      : Math.max(0, Math.min(3, sp.getInt("launcher_theme", 0)));
+              }
+
+              private int themeBg() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFF0B100C;
+                      case 2: return 0xFF071018;
+                      case 3: return 0xFF0D0F12;
+                      default: return 0xFF0B0A09;
+                  }
+              }
+
+              private int themePanel() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFF182119;
+                      case 2: return 0xFF102431;
+                      case 3: return 0xFF1A1D22;
+                      default: return 0xFF1C1914;
+                  }
+              }
+
+              private int themePanelDeep() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFF10180F;
+                      case 2: return 0xFF0A1A25;
+                      case 3: return 0xFF111419;
+                      default: return 0xFF12100D;
+                  }
+              }
+
+              private int themeAccent() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFFD0B06A;
+                      case 2: return 0xFF7DCBE0;
+                      case 3: return 0xFFA9C178;
+                      default: return 0xFFC9A55F;
+                  }
+              }
+
+              private int themePrimary() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFF596E42;
+                      case 2: return 0xFF24617A;
+                      case 3: return 0xFF485C40;
+                      default: return 0xFF8E1F1A;
+                  }
+              }
+
+              private int themeBorder() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFF50624B;
+                      case 2: return 0xFF3E7184;
+                      case 3: return 0xFF59625A;
+                      default: return 0xFF54493A;
+                  }
+              }
+
+              private int themeText() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFFE5E0CF;
+                      case 2: return 0xFFE0EEF3;
+                      case 3: return 0xFFE6E8DE;
+                      default: return 0xFFEADFC6;
+                  }
+              }
+
+              private int themeMuted() {
+                  switch (themeIndex()) {
+                      case 1: return 0xFFAAB49E;
+                      case 2: return 0xFFA0BAC5;
+                      case 3: return 0xFFADB5AA;
+                      default: return 0xFFA0957F;
+                  }
+              }
+
+              private void applyLauncherTheme() {
+                  if (box == null) return;
+                  styleLauncher(box);
+                  getWindow().setStatusBarColor(themeBg());
+                  getWindow().setNavigationBarColor(themeBg());
+                  applyModeTheme();
+                  box.invalidate();
+              }
+
+              private void applyModeTheme() {
+                  if (spMode == null || banner == null) return;
+                  boolean mp = spMode.getSelectedItemPosition() == 1;
+                  if (tp != null && sbLook != null && sbGyro != null && cbHaptic != null) {
+                      tp.edit().putFloat("mouse_sens", 1.0f + sbLook.getProgress() * 0.5f)
+                          .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f)
+                          .putBoolean("haptic", cbHaptic.isChecked()).apply();
+                  }
+                  tp = getSharedPreferences(mp ? "touch_mp" : "touch_sp", MODE_PRIVATE);
+                  if (sbLook != null) sbLook.setProgress(Math.max(0, Math.min(38, Math.round((tp.getFloat("mouse_sens", 5.0f) - 1.0f) * 2f))));
+                  if (sbGyro != null) sbGyro.setProgress(Math.max(0, Math.min(49, Math.round((tp.getFloat("gyro_sens", 1.0f) - 0.1f) * 10))));
+                  if (cbHaptic != null) cbHaptic.setChecked(tp.getBoolean("haptic", false));
+                  banner.setMultiplayer(mp);
+                  box.setBackgroundColor(themeBg());
+                  launcherTitle.setTextColor(themeText());
+                  modeHint.setBackground(panel(themePanel(), themeBorder()));
+                  int a = mp ? themeAccent() : themePrimary();
+                  launchButton.setBackground(new android.graphics.drawable.RippleDrawable(
+                      android.content.res.ColorStateList.valueOf(0x44FFFFFF),
+                      new MilPanel(shade(a, 1.3f), shade(a, 0.7f), themeAccent(), 0), null));
+                  launchButton.setTextColor(mp ? themeBg() : 0xFFFFF1D0);
+                  serverButton.setVisibility(mp ? View.VISIBLE : View.GONE);
+              }
+
+              private int dp(float value) {
+                  return Math.round(value * getResources().getDisplayMetrics().density);
+              }
+
+              private class BannerArt extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private boolean multiplayer;
+                  BannerArt(Context context) { super(context); setLayerType(View.LAYER_TYPE_SOFTWARE, null); }
+                  void setMultiplayer(boolean value) { multiplayer = value; invalidate(); }
+
+                  private void color(Canvas c, int col) {
+                      paint.setShader(null);
+                      paint.setColor(col);
+                      paint.setStyle(Paint.Style.FILL);
+                  }
+
+                  @Override protected void onDraw(Canvas canvas) {
+                      super.onDraw(canvas);
+                      float w = getWidth(), h = getHeight(), d = getResources().getDisplayMetrics().density;
+                      RectF card = new RectF(0, 0, w, h);
+                      canvas.save();
+                      canvas.clipPath(chamfer(0, 0, w, h, 16 * d));
+
+                      paint.setShader(new LinearGradient(0, 0, w, h,
+                          new int[] { themeBg(), themePanel(), themePanelDeep() }, null, Shader.TileMode.CLAMP));
+                      canvas.drawRect(card, paint);
+                      paint.setShader(null);
+
+                      // Ksiegawe, blade swiatlo ksiezyca i pasma mgly.
+                      paint.setShader(new android.graphics.RadialGradient(w * .77f, h * .30f, h * .28f,
+                          new int[] { 0x66D9D4BB, 0x22C7C4B9, 0x000B1119 }, null, Shader.TileMode.CLAMP));
+                      canvas.drawCircle(w * .77f, h * .30f, h * .28f, paint);
+                      paint.setShader(null);
+                      color(canvas, 0xFFD8D0B8);
+                      canvas.drawCircle(w * .77f, h * .30f, h * .105f, paint);
+                      color(canvas, 0xFF9BA7A2);
+                      canvas.drawCircle(w * .80f, h * .265f, h * .095f, paint);
+
+                      // Reflektory: dwa jasne stozki swiatla w mgle.
+                      paint.setStyle(Paint.Style.FILL);
+                      for (int bi = 0; bi < 2; bi++) {
+                          float bx = w * (bi == 0 ? .10f : .27f);
+                          float tx = w * (bi == 0 ? .36f : .06f);
+                          paint.setShader(new LinearGradient(bx, h * .95f, tx, h * .05f, 0x33E8E0C0, 0x00E8E0C0, Shader.TileMode.CLAMP));
+                          Path beam = new Path();
+                          beam.moveTo(bx - 6 * d, h * .95f); beam.lineTo(bx + 6 * d, h * .95f);
+                          beam.lineTo(tx + 26 * d, h * .05f); beam.lineTo(tx - 26 * d, h * .05f); beam.close();
+                          canvas.drawPath(beam, paint);
+                      }
+                      paint.setShader(null);
+
+                      // Dalekie wzgorza i las.
+                      paint.setColor(shade(themePanel(), 1.15f));
+                      Path hills = new Path();
+                      hills.moveTo(0, h * .72f); hills.lineTo(w * .18f, h * .58f);
+                      hills.lineTo(w * .34f, h * .72f); hills.lineTo(w * .53f, h * .56f);
+                      hills.lineTo(w * .72f, h * .74f); hills.lineTo(w, h * .58f);
+                      hills.lineTo(w, h); hills.lineTo(0, h); hills.close();
+                      canvas.drawPath(hills, paint);
+
+                      // Zamek: wieze, mury i ostre dachy.
+                      color(canvas, shade(themeBg(), 0.75f));
+                      float baseY = h * .88f;
+                      canvas.drawRect(w * .36f, h * .49f, w * .81f, baseY, paint);
+                      canvas.drawRect(w * .30f, h * .60f, w * .39f, baseY, paint);
+                      canvas.drawRect(w * .78f, h * .55f, w * .88f, baseY, paint);
+                      Path roof = new Path();
+                      roof.moveTo(w * .29f, h * .60f); roof.lineTo(w * .345f, h * .39f);
+                      roof.lineTo(w * .40f, h * .60f); roof.close(); canvas.drawPath(roof, paint);
+                      roof.reset(); roof.moveTo(w * .34f, h * .50f); roof.lineTo(w * .405f, h * .31f);
+                      roof.lineTo(w * .47f, h * .50f); roof.close(); canvas.drawPath(roof, paint);
+                      roof.reset(); roof.moveTo(w * .72f, h * .56f); roof.lineTo(w * .83f, h * .32f);
+                      roof.lineTo(w * .94f, h * .56f); roof.close(); canvas.drawPath(roof, paint);
+                      // Blankowane krenelaze.
+                      for (int i = 0; i < 5; i++) {
+                          float x = w * (.38f + i * .085f);
+                          canvas.drawRect(x, h * .45f, x + w * .035f, h * .51f, paint);
+                      }
+                      // Okna zamkowe.
+                      color(canvas, multiplayer ? themeAccent() : themePrimary());
+                      for (int i = 0; i < 4; i++) {
+                          float x = w * (.43f + i * .105f);
+                          canvas.drawRoundRect(new RectF(x, h * .61f, x + w * .018f, h * .72f), 3 * d, 3 * d, paint);
+                      }
+                      color(canvas, multiplayer ? themeAccent() : themePrimary());
+                      canvas.drawRoundRect(new RectF(w * .555f, h * .70f, w * .615f, baseY), 10 * d, 10 * d, paint);
+
+                      // Dolna mgla, cienka zlota linia i delikatne ziarno.
+                      paint.setShader(new LinearGradient(0, h * .62f, 0, h,
+                          new int[] { 0x000E1720, 0xAA080E15, 0xEE070B11 }, null, Shader.TileMode.CLAMP));
+                      canvas.drawRect(0, h * .62f, w, h, paint);
+                      paint.setShader(null);
+                      color(canvas, (themeAccent() & 0x00FFFFFF) | 0x55000000);
+                      canvas.drawRect(0, h - dp(2), w, h, paint);
+                      // Drut kolczasty przy dolnej krawedzi.
+                      float wy = h * 0.90f;
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(Math.max(1f, 1.2f * d));
+                      paint.setColor(0xCC77705F);
+                      Path wire = new Path();
+                      wire.moveTo(0, wy);
+                      for (float x = 0; x <= w + 8 * d; x += 6 * d) wire.lineTo(x, wy + (float) Math.sin(x / (13 * d)) * 3.2f * d);
+                      canvas.drawPath(wire, paint);
+                      for (float x = 14 * d; x < w; x += 30 * d) {
+                          float y = wy + (float) Math.sin(x / (13 * d)) * 3.2f * d;
+                          canvas.drawLine(x - 3.5f * d, y - 3.5f * d, x + 3.5f * d, y + 3.5f * d, paint);
+                          canvas.drawLine(x - 3.5f * d, y + 3.5f * d, x + 3.5f * d, y - 3.5f * d, paint);
+                      }
+
+                      // Winieta.
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setShader(new android.graphics.RadialGradient(w / 2f, h / 2f, Math.max(w, h) * 0.75f,
+                          new int[] { 0x00000000, 0x00000000, 0xB0000000 }, new float[] { 0f, 0.55f, 1f }, Shader.TileMode.CLAMP));
+                      canvas.drawRect(card, paint);
+                      paint.setShader(null);
+
+                      // Pieczec "STRENG GEHEIM" (scisle tajne).
+                      canvas.save();
+                      canvas.rotate(-7f, w * 0.22f, h * 0.20f);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(2f * d);
+                      paint.setColor(0xCC9B1D1D);
+                      canvas.drawRect(new RectF(w * 0.22f - 64 * d, h * 0.20f - 13 * d, w * 0.22f + 64 * d, h * 0.20f + 13 * d), paint);
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setTextAlign(Paint.Align.CENTER);
+                      paint.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                      paint.setTextSize(13 * d);
+                      paint.setLetterSpacing(0.12f);
+                      canvas.drawText("STRENG GEHEIM", w * 0.22f, h * 0.20f + 5 * d, paint);
+                      paint.setLetterSpacing(0f);
+                      paint.setTypeface(null);
+                      canvas.restore();
+
+                      // Ramka.
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(Math.max(1, d));
+                      paint.setColor(0x88B8935A);
+                      canvas.drawPath(chamfer(0, 0, w, h, 16 * d), paint);
+                      paint.setStyle(Paint.Style.FILL);
+                      canvas.restore();
+                  }
+              }
+
+              int shade(int c, float f) {
+                  int r = Math.min(255, (int) (((c >> 16) & 255) * f));
+                  int g = Math.min(255, (int) (((c >> 8) & 255) * f));
+                  int b = Math.min(255, (int) ((c & 255) * f));
+                  return (c & 0xFF000000) | (r << 16) | (g << 8) | b;
+              }
+
+              // prostokat ze sciętymi rogami (lewy gorny i prawy dolny) - wojskowa "blacha"
+              Path chamfer(float l, float t, float r, float b, float cut) {
+                  Path p = new Path();
+                  p.moveTo(l + cut, t);
+                  p.lineTo(r, t);
+                  p.lineTo(r, b - cut);
+                  p.lineTo(r - cut, b);
+                  p.lineTo(l, b);
+                  p.lineTo(l, t + cut);
+                  p.close();
+                  return p;
+              }
+
+              class MilPanel extends android.graphics.drawable.Drawable {
+                  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final int top, bottom, stroke, bar;
+                  MilPanel(int top, int bottom, int stroke, int bar) {
+                      this.top = top; this.bottom = bottom; this.stroke = stroke; this.bar = bar;
+                  }
+                  @Override public void draw(Canvas cv) {
+                      android.graphics.Rect r = getBounds();
+                      if (r.width() < 4 || r.height() < 4) return;
+                      float sw = Math.max(1f, dp(1));
+                      float cut = Math.min(dp(8), r.height() / 3f);
+                      float l = r.left + sw / 2f, t = r.top + sw / 2f, rt = r.right - sw / 2f, bt = r.bottom - sw / 2f;
+                      Path path = chamfer(l, t, rt, bt, cut);
+                      p.setStyle(Paint.Style.FILL);
+                      p.setShader(new LinearGradient(0, t, 0, bt, top, bottom, Shader.TileMode.CLAMP));
+                      cv.drawPath(path, p);
+                      p.setShader(null);
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(sw);
+                      p.setColor(stroke);
+                      cv.drawPath(path, p);
+                      p.setStyle(Paint.Style.FILL);
+                      if (bar != 0) {
+                          p.setColor(bar);
+                          cv.drawRect(l, t + cut, l + dp(3), bt, p);
+                      }
+                      // nity w niescietych rogach
+                      p.setColor((stroke & 0x00FFFFFF) | 0xAA000000);
+                      float rr = Math.max(1f, dp(1.3f));
+                      cv.drawCircle(rt - dp(6), t + dp(6), rr, p);
+                      cv.drawCircle(l + dp(8), bt - dp(6), rr, p);
+                  }
+                  @Override public void setAlpha(int a) { }
+                  @Override public void setColorFilter(android.graphics.ColorFilter cf) { }
+                  @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+              }
+
+              // linia pod naglowkiem sekcji + krotki mosiezny znacznik
+              class Rule extends android.graphics.drawable.Drawable {
+                  private final Paint p = new Paint();
+                  private final int line, mark;
+                  Rule(int line, int mark) { this.line = line; this.mark = mark; }
+                  @Override public void draw(Canvas cv) {
+                      android.graphics.Rect r = getBounds();
+                      p.setColor(line);
+                      cv.drawRect(r.left, r.bottom - dp(1), r.right, r.bottom, p);
+                      p.setColor(mark);
+                      cv.drawRect(r.left, r.bottom - dp(2), r.left + dp(40), r.bottom, p);
+                  }
+                  @Override public void setAlpha(int a) { }
+                  @Override public void setColorFilter(android.graphics.ColorFilter cf) { }
+                  @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+              }
+
+              android.graphics.drawable.Drawable panel(int color, int stroke) {
+                  return new MilPanel(shade(color, 1.12f), color, stroke, 0);
               }
 
               void styleLauncher(View view) {
-                  if (view instanceof ScrollView || view instanceof LinearLayout) {
-                      view.setBackgroundColor(Color.rgb(12, 15, 16));
+                  if (view instanceof CheckBox) {
+                      CheckBox c = (CheckBox) view;
+                      c.setTextColor(themeText());
+                      c.setTextSize(12);
+                      c.setButtonTintList(android.content.res.ColorStateList.valueOf(themeAccent()));
+                      c.setPadding(dp(3), dp(5), dp(3), dp(5));
                   } else if (view instanceof Button) {
                       Button b = (Button) view;
-                      b.setTextColor(Color.rgb(238, 222, 190));
-                      b.setAllCaps(false);
-                      b.setTextSize(14);
-                      b.setPadding(14, 11, 14, 11);
-                      b.setBackground(panel(Color.rgb(34, 42, 44), Color.rgb(115, 82, 42)));
+                      boolean primary = "primary".equals(b.getTag());
+                      b.setTextColor(primary ? 0xFFFFF1D0 : themeText());
+                      b.setAllCaps(true);
+                      b.setLetterSpacing(0.05f);
+                      b.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                      b.setTextSize(primary ? 17 : 12);
+                      b.setGravity(Gravity.CENTER);
+                      b.setMinHeight(dp(primary ? 58 : 48));
+                      b.setPadding(dp(16), dp(10), dp(14), dp(10));
+                      android.graphics.drawable.Drawable bg;
+                      if (primary) {
+                          bg = new MilPanel(shade(themePrimary(), 1.3f), shade(themePrimary(), 0.7f), themeAccent(), 0);
+                          b.setElevation(dp(3));
+                      } else {
+                          bg = new MilPanel(shade(themePanel(), 1.18f), themePanel(), themeBorder(), themeAccent());
+                      }
+                      b.setBackground(new android.graphics.drawable.RippleDrawable(
+                          android.content.res.ColorStateList.valueOf(0x33FFFFFF), bg, null));
                   } else if (view instanceof EditText) {
                       EditText e = (EditText) view;
-                      e.setTextColor(Color.rgb(238, 232, 216));
-                      e.setHintTextColor(Color.rgb(133, 139, 132));
-                      e.setPadding(12, 10, 12, 10);
-                      e.setBackground(panel(Color.rgb(25, 31, 33), Color.rgb(82, 91, 87)));
+                      e.setTextColor(themeText());
+                      e.setHintTextColor(themeMuted());
+                      e.setTextSize(14);
+                      e.setPadding(dp(12), dp(10), dp(12), dp(10));
+                      e.setMinHeight(dp(46));
+                      e.setBackground(panel(themePanelDeep(), themeBorder()));
+                  } else if (view instanceof SeekBar) {
+                      SeekBar sb = (SeekBar) view;
+                      sb.setProgressTintList(android.content.res.ColorStateList.valueOf(themeAccent()));
+                      sb.setThumbTintList(android.content.res.ColorStateList.valueOf(themeAccent()));
+                  } else if (view instanceof Spinner) {
+                      view.setBackground(panel(themePanelDeep(), themeBorder()));
                   } else if (view instanceof TextView) {
                       TextView tv = (TextView) view;
-                      if (tv.getTextSize() <= 15 * getResources().getDisplayMetrics().scaledDensity) {
-                          tv.setTextColor(Color.rgb(197, 201, 188));
+                      if ("section-label".equals(tv.getTag())) {
+                          tv.setTextColor(themeAccent());
+                          tv.setBackground(new Rule(themeBorder(), themeAccent()));
+                      } else if ("title-pre".equals(tv.getTag())) {
+                          tv.setTextColor(themeAccent());
+                      } else if (tv.getTextSize() <= 15 * getResources().getDisplayMetrics().scaledDensity) {
+                          tv.setTextColor(themeMuted());
                       }
+                  } else if (view instanceof ScrollView || view instanceof LinearLayout) {
+                      view.setBackgroundColor(themeBg());
+                  }
+
+                  ViewGroup.LayoutParams raw = view.getLayoutParams();
+                  if (raw instanceof LinearLayout.LayoutParams) {
+                      LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) raw;
+                      lp.topMargin = Math.max(lp.topMargin, dp(3));
+                      lp.bottomMargin = Math.max(lp.bottomMargin, dp(6));
+                      view.setLayoutParams(lp);
                   }
                   if (view instanceof ViewGroup) {
                       ViewGroup group = (ViewGroup) view;
@@ -2295,7 +3371,28 @@ jobs:
                   }
               }
 
-              void label(String s) { TextView tv = new TextView(this); tv.setText(s); tv.setPadding(0, 28, 0, 4); box.addView(tv); }
+              void label(String s) {
+                  boolean major = s.length() > 4 && s.equals(s.toUpperCase(java.util.Locale.ROOT));
+                  TextView tv = new TextView(this);
+                  if (major) {
+                      tv.setText("■  " + s);
+                      tv.setTextColor(themeAccent());
+                      tv.setTextSize(12);
+                      tv.setTypeface(Typeface.create("monospace", Typeface.BOLD));
+                      tv.setTag("section-label");
+                      tv.setLetterSpacing(0.06f);
+                      tv.setPadding(dp(2), dp(20), dp(2), dp(7));
+                  } else {
+                      tv.setText(s.toUpperCase(java.util.Locale.ROOT));
+                      tv.setTextColor(themeMuted());
+                      tv.setTextSize(10);
+                      tv.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                      tv.setTag("sub-label");
+                      tv.setLetterSpacing(0.08f);
+                      tv.setPadding(dp(2), dp(10), dp(2), dp(3));
+                  }
+                  box.addView(tv);
+              }
 
               Spinner spin(String[] items, String key) {
                   Spinner s = new Spinner(this);
@@ -2303,21 +3400,21 @@ jobs:
                       android.R.layout.simple_spinner_item, items) {
                       @Override public View getView(int position, View convert, ViewGroup parent) {
                           TextView tv = (TextView) super.getView(position, convert, parent);
-                          tv.setTextColor(Color.rgb(238, 222, 190));
+                          tv.setTextColor(themeText());
                           tv.setPadding(12, 10, 12, 10);
                           return tv;
                       }
                       @Override public View getDropDownView(int position, View convert, ViewGroup parent) {
                           TextView tv = (TextView) super.getDropDownView(position, convert, parent);
-                          tv.setTextColor(Color.rgb(238, 222, 190));
-                          tv.setBackgroundColor(Color.rgb(27, 34, 37));
+                          tv.setTextColor(themeText());
+                          tv.setBackgroundColor(themePanel());
                           tv.setPadding(16, 14, 16, 14);
                           return tv;
                       }
                   };
                   adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
                   s.setAdapter(adapter);
-                  s.setBackground(panel(Color.rgb(25, 31, 33), Color.rgb(82, 91, 87)));
+                  s.setBackground(panel(themePanelDeep(), themeBorder()));
                   s.setSelection(Math.min(sp.getInt(key, 0), items.length - 1));
                   box.addView(s);
                   return s;
@@ -2338,10 +3435,10 @@ jobs:
                   SeekBar sb = new SeekBar(this);
                   sb.setMax(max);
                   sb.setProgress(Math.max(0, Math.min(max, cur)));
-                  tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(sb.getProgress())));
+                  tv.setText(title + ": " + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(sb.getProgress())));
                   sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                       @Override public void onProgressChanged(SeekBar s, int pr, boolean user) {
-                          tv.setText(title + ": x" + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(pr)));
+                          tv.setText(title + ": " + String.format(java.util.Locale.US, "%.2f", val.applyAsDouble(pr)));
                       }
                       @Override public void onStartTrackingTouch(SeekBar s) { }
                       @Override public void onStopTrackingTouch(SeekBar s) { }
@@ -2358,11 +3455,47 @@ jobs:
               }
 
               void start() {
+                  String fv = etFov.getText().toString().trim();
+                  if (!fv.isEmpty()) {
+                      try {
+                          int f = Integer.parseInt(fv);
+                          if (f < 60 || f > 120) throw new NumberFormatException();
+                      } catch (Exception ex) {
+                          new AlertDialog.Builder(this).setTitle(t("Nieprawidłowe FOV", "Invalid FOV"))
+                              .setMessage(t("Podaj wartość od 60 do 120.", "Enter a value between 60 and 120."))
+                              .setPositiveButton("OK", null).show();
+                          return;
+                      }
+                  }
+                  File pk3dir = new File(base(), "main");
+                  File[] pk3files = pk3dir.listFiles((dir, name) -> name.toLowerCase(java.util.Locale.ROOT).endsWith(".pk3"));
+                  StringBuilder warnings = new StringBuilder();
+                  if (pk3files == null || pk3files.length == 0) {
+                      warnings.append(t("Nie znaleziono plików .pk3 w ", "No .pk3 files found in "))
+                          .append(pk3dir.getAbsolutePath()).append(". ")
+                          .append(t("Gra może nie wystartować bez oryginalnych danych gry.", "The game may not start without the original game data."));
+                  }
+                  if (getFilesDir().getUsableSpace() < 180L * 1024L * 1024L) {
+                      if (warnings.length() > 0) warnings.append("\n\n");
+                      warnings.append(t("Mało wolnego miejsca — mniej niż 180 MB.", "Low free storage — less than 180 MB."));
+                  }
+                  if (warnings.length() > 0) {
+                      new AlertDialog.Builder(this).setTitle(t("Kontrola przed uruchomieniem", "Pre-launch check"))
+                          .setMessage(warnings.toString())
+                          .setPositiveButton(t("Kontynuuj", "Continue"), (d, w) -> launchGame())
+                          .setNegativeButton(t("Wróć", "Back"), null).show();
+                      return;
+                  }
+                  launchGame();
+              }
+
+              void launchGame() {
                   sp.edit().putInt("mode", spMode.getSelectedItemPosition()).putInt("res", spRes.getSelectedItemPosition()).putString("resW", etW.getText().toString()).putString("resH", etH.getText().toString()).putBoolean("keepAr", cbKeepAr.isChecked()).putString("pname", etName.getText().toString())
                       .putInt("gfx", spGfx.getSelectedItemPosition()).putString("fov", etFov.getText().toString())
                       .putString("args", etArgs.getText().toString())
                       .putBoolean("touch", cbTouch.isChecked()).putBoolean("native", cbNative.isChecked()).commit();
-                  tp.edit().putFloat("sens2", 0.25f + sbLook.getProgress() / 20f)
+                  tp.edit().putBoolean("haptic", cbHaptic.isChecked()).apply();
+                  tp.edit().putFloat("mouse_sens", 1.0f + sbLook.getProgress() * 0.5f)
                       .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
                   boolean mp = spMode.getSelectedItemPosition() == 1;
                   final int[] rs = resolve();
@@ -2382,14 +3515,15 @@ jobs:
                   } else {
                       a.append(" +set r_mode -2 +set r_fullscreen 1");
                   }
-                  // szybki zapis/wczytanie (przyciski QSAVE/QLOAD na ekranie wysylaja F5/F9)
-                  if (!mp) a.append(" +bind F5 \"savegame quicksave\" +bind F9 \"loadgame quicksave\"");
-                  // wymuszone bindy pod przyciski dotykowe (domyslne bindy z pak0 robily: prawy przycisk myszy = skok, E = wychylenie)
-                  a.append(" +bind MOUSE2 \"+zoom\" +bind e \"+activate\" +bind ENTER \"+activate\" +bind KP_ENTER \"+activate\" +bind INS \"+leanright\"");
+                  // Bindy pod przyciski ekranowe i czulosc myszy ida przez plik cfg (+exec), a NIE przez argumenty:
+                  // silnik (Com_ParseCommandLine) tnie linie polecen na kazdym '+', takze wewnatrz cudzyslowu, wiec
+                  // +bind f "+activate" rozpadalo sie na `bind f "` i `activate"` i F zostawal niepodpiety.
+                  writeAndroidCfg(home, mp);
+                  a.append(" +exec rtcw_android.cfg");
                   int g = spGfx.getSelectedItemPosition();
-                  if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0");
-                  else if (g == 1) a.append(" +set r_picmip 1 +set r_subdivisions 8");
-                  else a.append(" +set r_picmip 0 +set r_subdivisions 4");
+                  if (g == 0) a.append(" +set r_picmip 3 +set r_fastsky 1 +set r_subdivisions 20 +set r_dynamiclight 0 +set cg_shadows 0 +set r_lodbias 2 +set com_maxfps 30");
+                  else if (g == 1) a.append(" +set r_picmip 1 +set r_fastsky 1 +set r_subdivisions 8 +set r_dynamiclight 0 +set cg_shadows 0 +set r_lodbias 1 +set com_maxfps 45");
+                  else a.append(" +set r_picmip 0 +set r_subdivisions 4 +set r_dynamiclight 1 +set cg_shadows 1 +set r_lodbias 0 +set com_maxfps 60");
                   String fov = etFov.getText().toString().trim();
                   if (!fov.isEmpty()) a.append(" +set cg_fov ").append(fov);
                   String nm = etName.getText().toString().replace("\"", "").replace(";", "").replace("\\", "").replace("\n", " ").trim();
@@ -2400,6 +3534,33 @@ jobs:
                   i.putExtra("mp", mp); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
                   i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
                   startActivity(i);
+              }
+
+              // plik wykonywany przy kazdym starcie, po wolfconfig.cfg i autoexec.cfg (nadpisuje stare bindy)
+              void writeAndroidCfg(File home, boolean mp) {
+                  float ms = 1.0f + sbLook.getProgress() * 0.5f;
+                  StringBuilder c = new StringBuilder();
+                  c.append("// Generowany przez launcher przy kazdym starcie. Wlasne ustawienia wpisuj do autoexec.cfg\n");
+                  c.append("// (przyciski ekranowe: UZYJ = F, CELUJ = MOUSE2, QSAVE = F5, QLOAD = F9)\n");
+                  c.append("unbind ENTER\n");
+                  c.append("unbind e\n");
+                  c.append("bind f \"+activate\"\n");
+                  c.append("bind MOUSE2 \"+zoom\"\n");
+                  c.append("bind INS \"+leanright\"\n");
+                  if (!mp) {
+                      c.append("bind F5 \"savegame quicksave\"\n");
+                      c.append("bind F9 \"loadgame quicksave\"\n");
+                  }
+                  c.append("seta sensitivity ").append(String.format(java.util.Locale.US, "%.1f", ms)).append("\n");
+                  try {
+                      File dir = new File(home, "main");
+                      dir.mkdirs();
+                      FileOutputStream o = new FileOutputStream(new File(dir, "rtcw_android.cfg"));
+                      o.write(c.toString().getBytes("UTF-8"));
+                      o.close();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "rtcw_android.cfg: " + e, Toast.LENGTH_LONG).show();
+                  }
               }
 
               // ---------- rozdzielczosc ----------
@@ -2416,7 +3577,7 @@ jobs:
                       sc + " (100%)  " + s[0] + "x" + s[1],
                       sc + " / 2 (50%)  " + ev(s[0] / 2f) + "x" + ev(s[1] / 2f),
                       sc + " / 3 (33%)  " + ev(s[0] / 3f) + "x" + ev(s[1] / 3f),
-                      "640 x 480",
+                      t("640 × 480 — pełny ekran", "640 × 480 — full screen"),
                       t("Własna", "Custom")
                   };
               }
@@ -2434,10 +3595,74 @@ jobs:
                           int w = 800, h = 600;
                           try { w = Integer.parseInt(etW.getText().toString().trim()); } catch (Exception e) { }
                           try { h = Integer.parseInt(etH.getText().toString().trim()); } catch (Exception e) { }
-                          return new int[] { Math.max(160, Math.min(4096, w)), Math.max(120, Math.min(4096, h)) };
+                          return new int[] { Math.max(160, Math.min(2560, w)), Math.max(120, Math.min(2560, h)) };
                       }
                       default: return new int[] { 0, 0 };
                   }
+              }
+
+              // ---------- multiplayer server hub: saved favorites + direct connect ----------
+              private java.util.ArrayList<String> serverFavorites() {
+                  java.util.Set<String> saved = sp.getStringSet("mp_favorites", new java.util.HashSet<String>());
+                  java.util.ArrayList<String> result = new java.util.ArrayList<>(saved);
+                  java.util.Collections.sort(result, String.CASE_INSENSITIVE_ORDER);
+                  return result;
+              }
+
+              private boolean validServerAddress(String address) {
+                  return address != null && address.matches("[A-Za-z0-9.\\-\\[\\]:]{1,120}");
+              }
+
+              private void serverHub() {
+                  java.util.ArrayList<String> favs = serverFavorites();
+                  String[] rows = favs.toArray(new String[0]);
+                  new AlertDialog.Builder(this)
+                      .setTitle(t("ULUBIONE SERWERY MULTIPLAYER", "MULTIPLAYER SERVER FAVORITES"))
+                      .setItems(rows, (dialog, which) -> {
+                          String address = rows[which];
+                          new AlertDialog.Builder(this).setTitle(address)
+                              .setMessage(t("Połącz z serwerem czy usuń go z ulubionych?", "Connect to this server or remove it from favorites?"))
+                              .setPositiveButton(t("Połącz", "Connect"), (d, w) -> connectServer(address))
+                              .setNeutralButton(t("Usuń", "Remove"), (d, w) -> {
+                                  java.util.HashSet<String> set = new java.util.HashSet<>(sp.getStringSet("mp_favorites", new java.util.HashSet<String>()));
+                                  set.remove(address);
+                                  sp.edit().putStringSet("mp_favorites", set).apply();
+                                  Toast.makeText(this, t("Usunięto z ulubionych", "Removed from favorites"), Toast.LENGTH_SHORT).show();
+                              }).setNegativeButton(t("Anuluj", "Cancel"), null).show();
+                      })
+                      .setPositiveButton(t("Dodaj serwer", "Add server"), (dialog, which) -> promptServerAddress(true))
+                      .setNeutralButton(t("Szybkie połączenie", "Quick connect"), (dialog, which) -> promptServerAddress(false))
+                      .setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
+              private void promptServerAddress(boolean favorite) {
+                  EditText address = new EditText(this);
+                  address.setSingleLine(true);
+                  address.setHint("example.org:27960");
+                  address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  new AlertDialog.Builder(this).setTitle(favorite ? t("Dodaj ulubiony serwer", "Add favorite server") : t("Szybkie połączenie", "Quick connect"))
+                      .setMessage(t("Wpisz adres IP lub nazwę hosta, opcjonalnie z portem.", "Enter an IP address or hostname, optionally with a port."))
+                      .setView(address)
+                      .setPositiveButton(favorite ? t("Dodaj", "Add") : t("Połącz", "Connect"), (d, w) -> {
+                          String value = address.getText().toString().trim();
+                          if (!validServerAddress(value)) {
+                              Toast.makeText(this, t("Nieprawidłowy adres. Użyj hosta lub IP bez spacji.", "Invalid address. Use a host or IP without spaces."), Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          if (favorite) {
+                              java.util.HashSet<String> set = new java.util.HashSet<>(sp.getStringSet("mp_favorites", new java.util.HashSet<String>()));
+                              set.add(value);
+                              sp.edit().putStringSet("mp_favorites", set).apply();
+                              Toast.makeText(this, t("Dodano do ulubionych", "Added to favorites"), Toast.LENGTH_SHORT).show();
+                          } else connectServer(value);
+                      }).setNegativeButton(t("Anuluj", "Cancel"), null).show();
+              }
+
+              private void connectServer(String address) {
+                  if (!validServerAddress(address)) return;
+                  spMode.setSelection(1);
+                  etArgs.setText("+connect " + address);
+                  start();
               }
 
               // ---------- edytor cfg ----------
@@ -2644,6 +3869,168 @@ jobs:
                   while ((r = in.read(b)) > 0) os.write(b, 0, r);
               }
 
+              // ---------- save manager / backup ----------
+              private File saveDirectory() { return new File(new File(getFilesDir(), "main"), "save"); }
+              private File saveBackupDirectory() { return new File(getFilesDir(), "save_backups"); }
+
+              private int countFiles(File dir) {
+                  if (dir == null || !dir.exists()) return 0;
+                  if (dir.isFile()) return 1;
+                  int count = 0;
+                  File[] children = dir.listFiles();
+                  if (children != null) for (File child : children) count += countFiles(child);
+                  return count;
+              }
+
+              private long directoryBytes(File dir) {
+                  if (dir == null || !dir.exists()) return 0;
+                  if (dir.isFile()) return dir.length();
+                  long total = 0;
+                  File[] children = dir.listFiles();
+                  if (children != null) for (File child : children) total += directoryBytes(child);
+                  return total;
+              }
+
+              private String saveSummary() {
+                  File dir = saveDirectory();
+                  int count = countFiles(dir);
+                  long bytes = directoryBytes(dir);
+                  return t("Folder zapisów: ", "Save folder: ") + dir.getAbsolutePath() + "\n" +
+                      t("Pliki: ", "Files: ") + count + "\n" +
+                      t("Rozmiar: ", "Size: ") + String.format(java.util.Locale.US, "%.2f MB", bytes / 1048576.0) + "\n" +
+                      t("Kopie: ", "Backups: ") + countBackupFiles();
+              }
+
+              private int countBackupFiles() {
+                  File dir = saveBackupDirectory();
+                  File[] files = dir.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".zip"));
+                  return files == null ? 0 : files.length;
+              }
+
+              private void saveManager() {
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(dp(18), dp(12), dp(18), dp(8));
+                  TextView info = new TextView(this);
+                  info.setText(saveSummary() + "\n\n" + t("Kopie są przechowywane w prywatnym katalogu aplikacji. Przy przywracaniu obecny stan jest najpierw archiwizowany.", "Backups are stored in the app's private folder. Before restoring, the current state is backed up automatically."));
+                  info.setTextSize(12);
+                  info.setTextColor(Color.rgb(194, 205, 205));
+                  layout.addView(info);
+                  Button make = new Button(this);
+                  make.setText(t("Utwórz kopię zapisów", "Create save backup"));
+                  make.setOnClickListener(v -> {
+                      try {
+                          File out = createSaveBackup();
+                          Toast.makeText(this, t("Kopia zapisana: ", "Backup saved: ") + out.getName(), Toast.LENGTH_LONG).show();
+                          info.setText(saveSummary());
+                      } catch (Exception ex) {
+                          Toast.makeText(this, "Backup error: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  layout.addView(make);
+                  Button restore = new Button(this);
+                  restore.setText(t("Przywróć kopię", "Restore backup"));
+                  restore.setOnClickListener(v -> chooseSaveBackup());
+                  layout.addView(restore);
+                  new AlertDialog.Builder(this).setTitle(t("MENEDŻER ZAPISÓW", "SAVE MANAGER"))
+                      .setView(layout).setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
+              private File createSaveBackup() throws Exception {
+                  File source = saveDirectory();
+                  if (countFiles(source) == 0) throw new Exception(t("Brak zapisów do skopiowania.", "There are no save files to back up."));
+                  File targetDir = saveBackupDirectory();
+                  if (!targetDir.exists() && !targetDir.mkdirs()) throw new Exception("Cannot create backup folder");
+                  String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(new java.util.Date());
+                  File target = new File(targetDir, "rtcw_save_" + stamp + ".zip");
+                  try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(new java.io.BufferedOutputStream(new FileOutputStream(target)))) {
+                      zipDirectory(source, source, zip);
+                  }
+                  return target;
+              }
+
+              private void zipDirectory(File root, File current, java.util.zip.ZipOutputStream zip) throws Exception {
+                  File[] children = current.listFiles();
+                  if (children == null) return;
+                  java.util.Arrays.sort(children);
+                  byte[] buffer = new byte[16384];
+                  for (File child : children) {
+                      if (child.isDirectory()) {
+                          zipDirectory(root, child, zip);
+                      } else {
+                          String entryName = root.toURI().relativize(child.toURI()).getPath();
+                          zip.putNextEntry(new java.util.zip.ZipEntry(entryName));
+                          try (InputStream in = new java.io.BufferedInputStream(new java.io.FileInputStream(child))) {
+                              int n;
+                              while ((n = in.read(buffer)) > 0) zip.write(buffer, 0, n);
+                          }
+                          zip.closeEntry();
+                      }
+                  }
+              }
+
+              private void chooseSaveBackup() {
+                  File dir = saveBackupDirectory();
+                  File[] files = dir.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".zip"));
+                  if (files == null || files.length == 0) {
+                      Toast.makeText(this, t("Nie ma żadnych kopii.", "No backups found."), Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                  String[] names = new String[files.length];
+                  for (int i = 0; i < files.length; i++) names[i] = files[i].getName();
+                  new AlertDialog.Builder(this).setTitle(t("Wybierz kopię do przywrócenia", "Choose a backup to restore"))
+                      .setItems(names, (d, which) -> new AlertDialog.Builder(this)
+                          .setTitle(names[which])
+                          .setMessage(t("Obecne zapisy zostaną najpierw zabezpieczone w nowej kopii.", "Current saves will first be protected in a new backup."))
+                          .setPositiveButton(t("Przywróć", "Restore"), (dd, ww) -> {
+                              try {
+                                  if (countFiles(saveDirectory()) > 0) createSaveBackup();
+                                  restoreSaveBackup(files[which]);
+                                  Toast.makeText(this, t("Przywrócono kopię zapisów.", "Save backup restored."), Toast.LENGTH_LONG).show();
+                              } catch (Exception ex) {
+                                  Toast.makeText(this, "Restore error: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                              }
+                          }).setNegativeButton(t("Anuluj", "Cancel"), null).show())
+                      .setNegativeButton(t("Anuluj", "Cancel"), null).show();
+              }
+
+              private void restoreSaveBackup(File backup) throws Exception {
+                  File dest = saveDirectory();
+                  deleteTree(dest);
+                  if (!dest.exists() && !dest.mkdirs()) throw new Exception("Cannot create save folder");
+                  String root = dest.getCanonicalPath() + File.separator;
+                  byte[] buffer = new byte[16384];
+                  try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(new java.io.BufferedInputStream(new java.io.FileInputStream(backup)))) {
+                      java.util.zip.ZipEntry entry;
+                      while ((entry = zip.getNextEntry()) != null) {
+                          File out = new File(dest, entry.getName());
+                          String canonical = out.getCanonicalPath();
+                          if (!canonical.startsWith(root)) throw new Exception("Unsafe archive path");
+                          if (entry.isDirectory()) {
+                              out.mkdirs();
+                          } else {
+                              File parent = out.getParentFile();
+                              if (parent != null) parent.mkdirs();
+                              try (OutputStream os = new java.io.BufferedOutputStream(new FileOutputStream(out))) {
+                                  int n;
+                                  while ((n = zip.read(buffer)) > 0) os.write(buffer, 0, n);
+                              }
+                          }
+                          zip.closeEntry();
+                      }
+                  }
+              }
+
+              private void deleteTree(File f) {
+                  if (f == null || !f.exists()) return;
+                  if (f.isDirectory()) {
+                      File[] children = f.listFiles();
+                      if (children != null) for (File child : children) deleteTree(child);
+                  }
+                  f.delete();
+              }
+
               // ---------- import pk3 (SAF) ----------
               @Override protected void onActivityResult(int rq, int rs, Intent d) {
                   super.onActivityResult(rq, rs, d);
@@ -2689,11 +4076,6 @@ jobs:
           }
           EOF
           find "$P" -type f | head -50
-
-      - uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.7'
-
       - name: Build APK
         working-directory: androidproj
         run: gradle --no-daemon assembleDebug
