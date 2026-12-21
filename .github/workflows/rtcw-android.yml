@@ -328,6 +328,11 @@ jobs:
             mkdir -p "$GITHUB_WORKSPACE/gamelibs/$L"
             G=main; [ "$D" = COOP ] && G=coopmain
             cp "$B/$G"/*.so "$GITHUB_WORKSPACE/gamelibs/$L/"
+            # moduly gry potrzebuja libm (inaczej dlopen: cannot locate symbol "tan")
+            for so in "$GITHUB_WORKSPACE/gamelibs/$L"/*.so; do
+              patchelf --add-needed libm.so "$so"
+              readelf -d "$so" | grep -q 'libm.so' || { echo "::error::brak libm w $so"; exit 1; }
+            done
             ls -l "$GITHUB_WORKSPACE/gamelibs/$L"
             cd "$GITHUB_WORKSPACE"
           }
