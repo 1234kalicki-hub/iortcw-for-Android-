@@ -100,15 +100,28 @@ jobs:
       - name: Build libcurl (pobieranie map z serwerow)
         run: |
           set -e
+          git clone --depth 1 --branch v3.6.2 --recurse-submodules --shallow-submodules https://github.com/Mbed-TLS/mbedtls.git "$GITHUB_WORKSPACE/mbedtls"
+          cmake -S "$GITHUB_WORKSPACE/mbedtls" -B "$GITHUB_WORKSPACE/mbedtls/build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF
+          cmake --build "$GITHUB_WORKSPACE/mbedtls/build"
+          M="$GITHUB_WORKSPACE/mbedtls"
           git clone --depth 1 --branch curl-8_10_1 https://github.com/curl/curl.git "$GITHUB_WORKSPACE/curl"
           cmake -S "$GITHUB_WORKSPACE/curl" -B "$GITHUB_WORKSPACE/curl/build" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DHTTP_ONLY=ON \
-            -DCURL_ENABLE_SSL=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_ZLIB=OFF -DUSE_LIBIDN2=OFF
+            -DCURL_ENABLE_SSL=ON -DCURL_USE_MBEDTLS=ON \
+            -DMBEDTLS_INCLUDE_DIR="$M/include" -DMBEDTLS_LIBRARY="$M/build/library/libmbedtls.a" \
+            -DMBEDX509_LIBRARY="$M/build/library/libmbedx509.a" -DMBEDCRYPTO_LIBRARY="$M/build/library/libmbedcrypto.a" \
+            -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=/system/etc/security/cacerts -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_ZLIB=OFF -DUSE_LIBIDN2=OFF
           cmake --build "$GITHUB_WORKSPACE/curl/build"
           mkdir -p "$GITHUB_WORKSPACE/native"
           cp "$GITHUB_WORKSPACE/curl/build/lib/libcurl.so" "$GITHUB_WORKSPACE/native/libcurl.so"
+
+      - name: Pobierz mod co-op (rtcwcoop)
+        run: git clone --depth 1 https://github.com/rtcwcoop/rtcwcoop.git "$GITHUB_WORKSPACE/COOP"
 
       - name: Build iortcw engines (SP + MP)
         run: |
@@ -122,7 +135,7 @@ jobs:
           CXXX="$TC/aarch64-linux-android24-clang++ -fPIC -Wno-error -Wno-register -Wno-c++11-narrowing -Wno-deprecated"
 
           # aarch64 w q_platform.h (jesli brak)
-          for f in $(find SP MP -name q_platform.h); do
+          for f in $(find SP MP COOP -name q_platform.h); do
             if ! grep -q aarch64 "$f"; then
               sed -i '0,/^#define __Q_PLATFORM_H/s//#define __Q_PLATFORM_H\n#ifdef __aarch64__\n#define ARCH_STRING "arm64"\n#define Q3_LITTLE_ENDIAN\n#endif/' "$f"
             fi
@@ -184,16 +197,16 @@ jobs:
               '#ifdef __ANDROID__\n\tif( 0 )\n#else\n\tif( ri.Cvar_VariableIntegerValue( "com_abnormalExit" ) )\n#endif\n')
           open(p, 'w').write(s)
           EOF
-          for D in SP MP; do
+          for D in SP MP COOP; do
             python3 "$GITHUB_WORKSPACE/engine_patch.py" "$D/code/sdl/sdl_glimp.c" || { echo "::error::patch sdl_glimp.c ($D) nie pasuje do zrodel"; exit 1; }
           done
           # Android: domyslne handlery sygnalow (crash trafia do logcat)
-          sed -i '/signal( SIG\(ILL\|FPE\|SEGV\), Sys_SigHandler );/d' SP/code/sys/sys_main.c MP/code/sys/sys_main.c
+          sed -i '/signal( SIG\(ILL\|FPE\|SEGV\), Sys_SigHandler );/d' SP/code/sys/sys_main.c MP/code/sys/sys_main.c COOP/code/sys/sys_main.c
 
           # Android: proces gry jest zabijany razem z aktywnoscia (albo przez system), wiec plik PID i flaga
           # com_abnormalExit zostaja po kazdym wyjsciu -> "safe video settings" (640x480 w oknie, czarny ekran).
           # Wylaczamy oba mechanizmy (jak w repo 3DsbsRTCW).
-          for D in SP MP; do
+          for D in SP MP COOP; do
             sed -i 's|^void Sys_InitPIDFile( const char \*gamedir ) {$|&\n#ifdef __ANDROID__\n\treturn;\n#endif|' "$D/code/sys/sys_main.c"
             grep -A3 '^void Sys_InitPIDFile' "$D/code/sys/sys_main.c" | grep -q '__ANDROID__' || { echo "::error::patch Sys_InitPIDFile ($D) nie pasuje do zrodel"; exit 1; }
           done
@@ -238,6 +251,26 @@ jobs:
 
           cat > "$GITHUB_WORKSPACE/catcher.c" <<'EOF'
           #include <jni.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          extern void Cbuf_AddText(const char *text);
+          static char pending[1024];
+          static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+          void rtcw_runcmd(void)
+          {
+              pthread_mutex_lock(&lock);
+              if (pending[0]) { Cbuf_AddText(pending); pending[0] = 0; }
+              pthread_mutex_unlock(&lock);
+          }
+          JNIEXPORT void JNICALL Java_com_rtcw_android_GameActivity_nativeCommand(JNIEnv *env, jclass cls, jstring cmd)
+          {
+              const char *c = (*env)->GetStringUTFChars(env, cmd, 0);
+              if (!c) return;
+              pthread_mutex_lock(&lock);
+              snprintf(pending, sizeof pending, "%s\n", c);
+              pthread_mutex_unlock(&lock);
+              (*env)->ReleaseStringUTFChars(env, cmd, c);
+          }
           extern int Key_GetCatcher(void);
           extern int Cvar_VariableIntegerValue(const char *var_name);
           /* -1 = silnik jeszcze nie wystartowal; 0 = gra bez menu/konsoli/czatu; inaczej maska KEYCATCH_* */
@@ -247,6 +280,11 @@ jobs:
               return Key_GetCatcher();
           }
           EOF
+
+          for D in SP MP COOP; do
+            sed -i 's|^void Com_Frame( void ) {|&\n\t{ extern void rtcw_runcmd( void ); rtcw_runcmd(); }|' "$D/code/qcommon/common.c"
+            grep -q 'rtcw_runcmd();' "$D/code/qcommon/common.c" || { echo "::error::patch Com_Frame ($D) nie pasuje"; exit 1; }
+          done
 
           build_engine() {
             D="$1"; LIBNAME="$2"; L=$(echo "$D" | tr 'A-Z' 'a-z')
@@ -267,7 +305,7 @@ jobs:
             fi
             B=$(ls -d build/release-linux-* | head -1)
             # Makefile buduje tez wariant rend2 (drugi renderer) - bierzemy tylko klasyczny
-            OBJS=$(find "$B" -name '*.o' -not -path "$B/ded/*" -not -path "$B/main/*" -not -path "$B/rend2/*" -not -path "$B/client_rend2/*")
+            OBJS=$(find "$B" -name '*.o' -not -path "$B/ded/*" -not -path "$B/main/*" -not -path "$B/coopmain/*" -not -path "$B/rend2/*" -not -path "$B/client_rend2/*")
             test -n "$OBJS"
             echo "Liczba obiektow: $(echo "$OBJS" | wc -l)"
             find "$B" -maxdepth 1 -type d
@@ -288,14 +326,69 @@ jobs:
             echo "U (niezdefiniowane, nie z libc/SDL/GL):"; grep ' U ' "$GITHUB_WORKSPACE/syms-$D.txt" | grep -v -E 'SDL_|gl[A-Z]|__android|@' | head -30 || true
             # moduly gry (.so) -> assets
             mkdir -p "$GITHUB_WORKSPACE/gamelibs/$L"
-            cp "$B"/main/*.so "$GITHUB_WORKSPACE/gamelibs/$L/"
+            G=main; [ "$D" = COOP ] && G=coopmain
+            cp "$B/$G"/*.so "$GITHUB_WORKSPACE/gamelibs/$L/"
             ls -l "$GITHUB_WORKSPACE/gamelibs/$L"
             cd "$GITHUB_WORKSPACE"
           }
 
           build_engine SP wolfsp
           build_engine MP wolfmp
+          build_engine COOP wolfcoop
+          # dane moda co-op (skrypty, menu)
+          (cd COOP/media/sp_pak_coop1 && zip -qr "$GITHUB_WORKSPACE/gamelibs/coop/sp_pak_coop1.pk3" .)
+          cp COOP/media/sp_pak4.pk3 "$GITHUB_WORKSPACE/gamelibs/coop/"
           grep -rn "ARCH_STRING" --include=*.c SP/code/sys MP/code/sys 2>/dev/null | head -5 || true
+
+      - name: Boty - zrodla
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          git clone --depth 1 https://github.com/S4NDM4NN/s4ndmod26.git mod26
+          curl -fL https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.bz2 | tar xj
+
+      - name: Boost dla Androida
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          TC="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "using clang : android : $TC/aarch64-linux-android24-clang++ : <archiver>$TC/llvm-ar <ranlib>$TC/llvm-ranlib ;" > "$HOME/user-config.jam"
+          cd boost_1_83_0
+          ./bootstrap.sh
+          ./b2 -j"$(nproc)" toolset=clang-android target-os=android link=static variant=release cxxflags=-fPIC \
+            --with-system --with-filesystem --with-regex --with-date_time --prefix="$GITHUB_WORKSPACE/boost" install
+
+      - name: Omni-bot
+        run: |
+          set -e -o pipefail
+          cd "$GITHUB_WORKSPACE"
+          cmake -S mod26/omnibot -B ob -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DOMNIBOT_ET=OFF -DOMNIBOT_RTCW=ON -DOMNIBOT_STATIC_BOOST=ON -DANDROID_DISABLE_FORMAT_STRING_CHECKS=ON \
+            -DBoost_DIR="$GITHUB_WORKSPACE/boost/lib/cmake/Boost-1.83.0" -DCMAKE_FIND_ROOT_PATH="$GITHUB_WORKSPACE/boost"
+          cmake --build ob 2>&1 | tee omnibot.log
+
+      - name: Moduly gry (qagame, cgame, ui)
+        run: |
+          set -e -o pipefail
+          cd "$GITHUB_WORKSPACE/mod26/mod/src"
+          "$GITHUB_WORKSPACE/boost_1_83_0/b2" -j"$(nproc)" toolset=clang-android target-os=android variant=release cflags=-fPIC cxxflags=-fPIC 2>&1 | tee "$GITHUB_WORKSPACE/mod.log"
+
+      - name: Boty - paczka bots.zip
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          B=botpack; mkdir -p $B/boty $B/omni-bot/rtcw content
+          for m in qagame cgame ui; do cp "$(find mod26/mod/src/build -name "$m.mp.*.so" | head -1)" $B/boty/$m.mp.arm64.so; done
+          unzip -qo mod26/assets/game/ob_media.pk3 -d content
+          for d in ui_mp sound models scripts gfx fonts; do cp -r mod26/mod/main/$d content/; done
+          (cd content && zip -qr ../$B/boty/zz_boty.pk3 .)
+          cp ob/RTCW/omnibot_rtcw.aarch64.so $B/omni-bot/
+          cp -r mod26/assets/global_scripts $B/omni-bot/
+          cp -r mod26/assets/nav mod26/assets/scripts $B/omni-bot/rtcw/
+          (cd $B && zip -qr ../bots.zip .)
 
       - name: Generate Android project
         run: |
@@ -308,8 +401,9 @@ jobs:
           JL="$P/app/src/main/jniLibs/arm64-v8a"
           cp "$GITHUB_WORKSPACE"/SDL/out/libs/arm64-v8a/libSDL2.so "$JL/"
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JL/"
-          cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$GITHUB_WORKSPACE"/native/libcurl.so "$JL/"
-          cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$P/app/src/main/assets/gamelibs/"
+          cp "$GITHUB_WORKSPACE"/native/libGL.so "$GITHUB_WORKSPACE"/native/libwolfsp.so "$GITHUB_WORKSPACE"/native/libwolfmp.so "$GITHUB_WORKSPACE"/native/libcurl.so "$GITHUB_WORKSPACE"/native/libwolfcoop.so "$JL/"
+          cp -r "$GITHUB_WORKSPACE"/gamelibs/sp "$GITHUB_WORKSPACE"/gamelibs/mp "$GITHUB_WORKSPACE"/gamelibs/coop "$P/app/src/main/assets/gamelibs/"
+          cp "$GITHUB_WORKSPACE/bots.zip" "$P/app/src/main/assets/"
 
           cat > "$P/settings.gradle" <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -507,7 +601,7 @@ jobs:
               @Override
               protected String[] getLibraries() {
                   boolean mp = getIntent().getBooleanExtra("mp", false);
-                  return new String[] { "c++_shared", "SDL2", "GL", mp ? "wolfmp" : "wolfsp" };
+                  return new String[] { "c++_shared", "SDL2", "GL", getIntent().getBooleanExtra("coop", false) ? "wolfcoop" : mp ? "wolfmp" : "wolfsp" };
               }
 
               @Override
@@ -744,6 +838,23 @@ jobs:
                   return b;
               }
 
+              private static native void nativeCommand(String cmd);
+
+              private void showCommandDialog() {
+                  final android.widget.EditText et = new android.widget.EditText(this);
+                  et.setSingleLine(true);
+                  et.setHint("addbot / map mp_beach / connect IP");
+                  new AlertDialog.Builder(this).setTitle(t("Komenda", "Command")).setView(et)
+                      .setPositiveButton(t("Wykonaj", "Run"), (d, w) -> nativeCommand(et.getText().toString()))
+                      .setNeutralButton(t("Boty", "Bots"), (d, w) -> {
+                          final String[] cmds = { "bot addbot", "bot maxbots 6", "bot maxbots 12", "bot maxbots 0", "bot kickall" };
+                          new AlertDialog.Builder(this).setItems(new String[] { t("Dodaj bota", "Add bot"), t("Graj 6 botami", "6 bots"),
+                              t("Graj 12 botami", "12 bots"), t("Wyłącz boty", "Bots off"), t("Wyrzuć wszystkie", "Kick all") },
+                              (d2, i) -> nativeCommand(cmds[i])).show();
+                      })
+                      .setNegativeButton(t("Zamknij", "Close"), null).show();
+              }
+
               private void addOverlay() {
                   FrameLayout overlay = new FrameLayout(this);
 
@@ -792,6 +903,7 @@ jobs:
 
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.addView(makeBarButton(t("KOMENDY", "COMMANDS"), v -> showCommandDialog()));
                   bar.addView(toggle);
                   bar.addView(gyroBtn);
                   bar.addView(kbBtn);
@@ -2818,7 +2930,7 @@ jobs:
 
                   label(t("KONFIGURACJA ROZGRYWKI", "GAME SETUP"));
                   label(t("Tryb gry", "Game mode"));
-                  spMode = spin(new String[] { t("☠  KAMPANIA — SINGLEPLAYER", "☠  CAMPAIGN — SINGLEPLAYER"), "⚔  MULTIPLAYER — SIEĆ" }, "mode");
+                  spMode = spin(new String[] { t("☠  KAMPANIA — SINGLEPLAYER", "☠  CAMPAIGN — SINGLEPLAYER"), "⚔  MULTIPLAYER — SIEĆ", "★  CO-OP", "🤖  BOTY" }, "mode");
                   modeHint = new TextView(this);
                   modeHint.setText(t("SINGLEPLAYER: kampania i zapis postępu. MULTIPLAYER: rozgrywka sieciowa i nick gracza.", "SINGLEPLAYER: campaign and saved progress. MULTIPLAYER: online play and player name."));
                   modeHint.setTextColor(Color.rgb(143, 151, 158));
@@ -3095,7 +3207,7 @@ jobs:
                       android.content.res.ColorStateList.valueOf(0x44FFFFFF),
                       new MilPanel(shade(a, 1.3f), shade(a, 0.7f), themeAccent(), 0), null));
                   launchButton.setTextColor(mp ? themeBg() : 0xFFFFF1D0);
-                  serverButton.setVisibility(mp ? View.VISIBLE : View.GONE);
+                  serverButton.setVisibility(mp || spMode.getSelectedItemPosition() == 2 ? View.VISIBLE : View.GONE);
               }
 
               private int dp(float value) {
@@ -3514,16 +3626,27 @@ jobs:
                   tp.edit().putBoolean("haptic", cbHaptic.isChecked()).apply();
                   tp.edit().putFloat("mouse_sens", 1.0f + sbLook.getProgress() * 0.5f)
                       .putFloat("gyro_sens", 0.1f + sbGyro.getProgress() / 10f).commit();
-                  boolean mp = spMode.getSelectedItemPosition() == 1;
+                  boolean bots = spMode.getSelectedItemPosition() == 3;
+                  boolean mp = spMode.getSelectedItemPosition() == 1 || bots;
                   final int[] rs = resolve();
                   File home = getFilesDir(), base = base();
                   new File(base, "main").mkdirs();
-                  copyAssets("gamelibs/" + (mp ? "mp" : "sp"), new File(home, "main"));
+                  boolean coop = spMode.getSelectedItemPosition() == 2;
+                  File modDir = new File(home, coop ? "coopmain" : "main");
+                  modDir.mkdirs();
+                  copyAssets("gamelibs/" + (coop ? "coop" : mp ? "mp" : "sp"), modDir);
 
                   StringBuilder a = new StringBuilder();
                   a.append("+set fs_basepath ").append(base).append(" +set fs_homepath ").append(home);
-                  int vm = (!mp || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
+                  int vm = (!mp || bots || cbNative.isChecked()) ? 0 : 1; // 0 = natywne .so, 1 = interpretowane QVM
                   a.append(" +set vm_game ").append(vm).append(" +set vm_cgame ").append(vm).append(" +set vm_ui ").append(vm);
+                  if (coop) a.append(" +set fs_game coopmain");
+                  if (mp || coop) a.append(" +set rate 25000 +set snaps 40 +set cl_maxpackets 125");
+                  if (bots) {
+                      unzipBots(home);
+                      a.append(" +set fs_game boty +set sv_pure 0 +set omnibot_enable 1 +set omnibot_path ").append(home).append("/omni-bot");
+                      if (etArgs.getText().toString().indexOf("+map") < 0) a.append(" +set g_gametype 5 +map mp_beach");
+                  }
                   a.append(" +set r_glDriver libEGL.so +set s_useOpenAL 0 +set r_fullscreen 1 +set cl_allowDownload 1 +set logfile 2");
                   // Skalowanie obrazu: 0x0 = natywna rozdzielczosc ekranu, inaczej tryb wlasny + stala powierzchnia (GameActivity)
                   if (rs[0] > 0) {
@@ -3548,7 +3671,7 @@ jobs:
                   a.append(" ").append(etArgs.getText().toString());
 
                   Intent i = new Intent(this, GameActivity.class);
-                  i.putExtra("mp", mp); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
+                  i.putExtra("mp", mp); i.putExtra("coop", coop); i.putExtra("args", a.toString()); i.putExtra("touch", cbTouch.isChecked());
                   i.putExtra("gles", spGl.getSelectedItemPosition() == 1 ? 1 : 2); i.putExtra("glFast", cbGlFast.isChecked());
               i.putExtra("resW", rs[0]); i.putExtra("resH", rs[1]); i.putExtra("keepAr", cbKeepAr.isChecked());
                   startActivity(i);
@@ -3678,7 +3801,7 @@ jobs:
 
               private void connectServer(String address) {
                   if (!validServerAddress(address)) return;
-                  spMode.setSelection(1);
+                  if (spMode.getSelectedItemPosition() != 2) spMode.setSelection(1);
                   etArgs.setText("+connect " + address);
                   start();
               }
@@ -3787,6 +3910,20 @@ jobs:
                   dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
                   dlg.show();
                   dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+              }
+
+              void unzipBots(File out) {
+                  try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(getAssets().open("bots.zip"))) {
+                      java.util.zip.ZipEntry e;
+                      while ((e = z.getNextEntry()) != null) {
+                          File f = new File(out, e.getName());
+                          if (e.isDirectory()) { f.mkdirs(); continue; }
+                          f.getParentFile().mkdirs();
+                          try (OutputStream os = new FileOutputStream(f)) { copy(z, os); }
+                      }
+                  } catch (Exception ex) {
+                      Toast.makeText(this, "bots: " + ex, Toast.LENGTH_LONG).show();
+                  }
               }
 
               void copyAssets(String dir, File out) {
